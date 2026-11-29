@@ -187,7 +187,9 @@ image: ## Create the runtime image from the existing package (IMAGE_REBUILD=true
 	if [ "$$(uname -s)" = "Linux" ]; then
 		ADD_HOST="--add-host host.docker.internal:host-gateway"
 	fi
+	# The docker-container driver cannot resolve host-gateway; the default driver can.
 	docker buildx build \
+		--builder default \
 		--platform $(PLATFORM) \
 		$$ADD_HOST \
 		--build-arg MM_PACKAGE="http://host.docker.internal:$(IMAGE_HTTP_PORT)/$$(basename "$$TARBALL")?v=$$PKG_SUM" \
