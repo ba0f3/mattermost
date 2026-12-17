@@ -1192,6 +1192,7 @@ func (ss *SqlStore) preMigration() error {
 
 	migrations := []sqlMigration{
 		{"renumber_roles_schemeid_migrations", 144, ss.doRenumberRolesSchemeIdMigrations},
+		{"renumber_fork_channel_migrations", 237, ss.doRenumberForkChannelMigrations},
 	}
 
 	// To check for empty DB and skip
@@ -1268,6 +1269,30 @@ WHERE (Version, Name) IN (
 		return errors.Wrap(err, "failed to renumber schema ID related migrations")
 	}
 
+	return nil
+}
+
+// Renumber fork migrations that collided with upstream v12.2.0/12.2.1 migrations.
+func (ss *SqlStore) doRenumberForkChannelMigrations() error {
+	if _, err := ss.GetMaster().Exec(`
+UPDATE db_migrations
+SET Version = CASE
+    WHEN Version = 237 AND Name = 'channel_posting_and_mandatory' THEN 245
+    WHEN Version = 238 AND Name = 'create_channelmemberseen' THEN 246
+END
+WHERE (Version, Name) IN (
+    (237, 'channel_posting_and_mandatory'),
+    (238, 'create_channelmemberseen')
+)
+AND NOT EXISTS (
+    SELECT 1 FROM db_migrations existing
+    WHERE existing.Version = CASE
+        WHEN db_migrations.Version = 237 THEN 245
+        WHEN db_migrations.Version = 238 THEN 246
+    END
+)`); err != nil {
+		return errors.Wrap(err, "failed to renumber fork channel migrations")
+	}
 	return nil
 }
 

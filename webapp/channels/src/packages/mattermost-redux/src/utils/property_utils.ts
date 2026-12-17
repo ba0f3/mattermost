@@ -101,14 +101,17 @@ export function isPropertyValueSet(raw: unknown): boolean {
     return !(Array.isArray(raw) && raw.length === 0);
 }
 
-function getFieldOptions(field: PropertyField): PropertyFieldOption[] {
+// A field's option list, or an empty one. attrs is loosely typed, so every
+// caller would otherwise repeat the same cast; an absent list and an empty list
+// are not distinguishable on the wire, so both read as empty here.
+export function getPropertyFieldOptions(field: PropertyField): PropertyFieldOption[] {
     return (field.attrs?.options as PropertyFieldOption[] | undefined) ?? [];
 }
 
 // The server normalises rank fields to a contiguous 1..N, so the positional
 // fallback only covers option lists cached before that ran.
 export function getOptionRank(field: PropertyField, optionId: string): number | undefined {
-    const options = getFieldOptions(field);
+    const options = getPropertyFieldOptions(field);
     const index = options.findIndex((option) => option.id === optionId);
     if (index < 0) {
         return undefined;
@@ -157,15 +160,33 @@ export function canMoveToOption(field: PropertyField, currentValue: unknown, opt
 // heading ("Classification"), not the slug.
 const CLASSIFICATION_FIELD_NAME = 'classification';
 
-function formatPropertyFieldLabel(name: string): string {
+// Title-cases an internal name so it reads as a heading. Also used directly by
+// the Manage Attributes page, which renders a field's slug as a page heading.
+export function formatPropertyFieldLabel(name: string): string {
     const trimmed = name.trim();
     if (!trimmed) {
-        return name;
+        return trimmed;
     }
     return trimmed.charAt(0).toLocaleUpperCase() + trimmed.slice(1);
 }
 
 // display_name is the admin-facing override; name is the CEL-safe slug fallback.
+/**
+ * Orders fields by attrs.sort_order ascending, then name. Ties break on name, not
+ * create_at: chip order is something people are told to read, so it must follow
+ * the configuration rather than insertion timing. The name compare uses a fixed
+ * locale; the default is the viewer's, which would order equal-ranked chips
+ * differently per user. Names are ASCII slugs, so this is total.
+ */
+export function comparePropertyFieldOrder(a: PropertyField, b: PropertyField): number {
+    const rankA = typeof a.attrs?.sort_order === 'number' ? a.attrs.sort_order : Number.MAX_SAFE_INTEGER;
+    const rankB = typeof b.attrs?.sort_order === 'number' ? b.attrs.sort_order : Number.MAX_SAFE_INTEGER;
+    if (rankA !== rankB) {
+        return rankA - rankB;
+    }
+    return a.name.localeCompare(b.name, 'en');
+}
+
 export function getPropertyFieldLabel(field: PropertyField): string {
     const displayName = field.attrs?.display_name;
     const raw = typeof displayName === 'string' && displayName ? displayName : field.name;

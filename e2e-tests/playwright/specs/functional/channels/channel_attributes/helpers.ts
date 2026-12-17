@@ -44,6 +44,51 @@ export function attributeName(suffix: string, uniqueId: string): string {
     return `${FIELD_PREFIX}_${suffix}_${uniqueId}`.replace(/[^A-Za-z0-9_]/g, '_');
 }
 
+export async function backfillChannelAttribute(
+    adminClient: Client4,
+    field: PropertyField,
+    value: unknown,
+): Promise<void> {
+    const perPage = 200;
+    let page = 0;
+    let visited = 0;
+    const localChannelIDs: string[] = [];
+
+    for (;;) {
+        const result = await adminClient.getChannelsMissingAttributeValue(GROUP, field.id, page, perPage);
+        for (const channel of result.channels) {
+            if (channel.is_local) {
+                localChannelIDs.push(channel.channel_id);
+            }
+        }
+
+        visited += result.channels.length;
+        if (visited >= result.total_count || result.channels.length < perPage) {
+            break;
+        }
+        page++;
+    }
+
+    // Collect every page before writing values. Updating while traversing an
+    // offset-paginated "missing" result would remove rows from earlier pages
+    // and cause later offsets to skip channels.
+    for (const channelID of localChannelIDs) {
+        await setChannelValue(adminClient, channelID, field, value);
+    }
+}
+
+export async function backfillAndRequireChannelAttribute(
+    adminClient: Client4,
+    field: PropertyField,
+    value: unknown,
+): Promise<PropertyField> {
+    await backfillChannelAttribute(adminClient, field, value);
+
+    return adminClient.patchPropertyField(GROUP, 'channel', field.id, {
+        attrs: {...field.attrs, required: true},
+    });
+}
+
 export async function createAttribute(
     adminClient: Client4,
     name: string,
@@ -78,7 +123,8 @@ export async function createAttribute(
             ...(optionColors?.[optionName] ? {color: optionColors[optionName]} : {}),
         }));
     }
-    if (required !== undefined) {
+    const requiresBackfill = objectType === 'channel' && required === true;
+    if (required !== undefined && !requiresBackfill) {
         attrs.required = required;
     }
     if (editable !== undefined) {
@@ -95,7 +141,24 @@ export async function createAttribute(
         field.attrs = attrs;
     }
 
-    return adminClient.createPropertyField(GROUP, objectType, field as Parameters<Client4['createPropertyField']>[2]);
+    const created = await adminClient.createPropertyField(
+        GROUP,
+        objectType,
+        field as Parameters<Client4['createPropertyField']>[2],
+    );
+    if (!requiresBackfill) {
+        return created;
+    }
+
+    const createdOptions = (created.attrs?.options ?? []) as Array<{id: string}>;
+    let backfillValue: unknown = 'e2e backfill';
+    if (created.type === 'select' || created.type === 'rank') {
+        backfillValue = createdOptions[0].id;
+    } else if (created.type === 'multiselect') {
+        backfillValue = [createdOptions[0].id];
+    }
+
+    return backfillAndRequireChannelAttribute(adminClient, created, backfillValue);
 }
 
 // Sets up channel state without driving the UI.
@@ -125,6 +188,50 @@ export async function assignAttributeOwner(
     return adminClient.patchPropertyField(GROUP, field.object_type, field.id, {
         attrs: {owners: [{id: ownerId, type: 'plugin', scopes: []}]},
     });
+}
+
+/**
+ * Unarchives a channel that still lacks values for the given required fields.
+ *
+ * A person's unarchive must supply every required value they can set, so each
+ * field's value writes are locked for the restore and its permissions put back
+ * afterwards. Required is already on, so the field patches don't trip the
+ * required gate.
+ */
+export async function unarchiveWithoutRequiredValues(
+    adminClient: Client4,
+    channelId: string,
+    fields: PropertyField[],
+): Promise<void> {
+    type Permissions = {restrictions: {value: {write: string}}};
+    const saved: Array<{field: PropertyField; permissions: Permissions}> = [];
+    try {
+        for (const field of fields) {
+            const current = (
+                await adminClient.getPropertyFields(GROUP, field.object_type, {
+                    targetType: TARGET_TYPE,
+                    targetId: '',
+                } as Parameters<Client4['getPropertyFields']>[2])
+            ).find((f) => f.id === field.id);
+            const permissions = (current as unknown as {permissions?: Permissions} | undefined)?.permissions;
+            if (!permissions) {
+                throw new Error(`field ${field.name} has no permissions to lock`);
+            }
+            const locked = structuredClone(permissions);
+            locked.restrictions.value.write = 'none';
+            await adminClient.patchPropertyField(GROUP, field.object_type, field.id, {
+                permissions: locked,
+            } as Partial<PropertyField>);
+            saved.push({field, permissions});
+        }
+        await adminClient.unarchiveChannel(channelId);
+    } finally {
+        for (const {field, permissions} of saved) {
+            await adminClient.patchPropertyField(GROUP, field.object_type, field.id, {
+                permissions,
+            } as Partial<PropertyField>);
+        }
+    }
 }
 
 export async function createChannelForAttributes(
@@ -195,7 +302,7 @@ export async function deleteAttributes(adminClient: Client4, fields: PropertyFie
 export async function purgeAttributes(adminClient: Client4): Promise<void> {
     for (const objectType of ['channel', 'user'] as const) {
         try {
-            const fields = await adminClient.getPropertyFields(GROUP, objectType, TARGET_TYPE);
+            const fields = await adminClient.getPropertyFields(GROUP, objectType, {targetType: TARGET_TYPE});
             const stale = (fields ?? []).filter(
                 (field) => field.name.startsWith(FIELD_PREFIX) && field.delete_at === 0,
             );
@@ -214,7 +321,7 @@ export async function purgeAttributes(adminClient: Client4): Promise<void> {
  * deletes a field someone meant to keep.
  */
 export async function assertNoForeignRequiredAttributes(adminClient: Client4): Promise<void> {
-    const fields = await adminClient.getPropertyFields(GROUP, 'channel', TARGET_TYPE, undefined, {perPage: 200});
+    const fields = await adminClient.getPropertyFields(GROUP, 'channel', {targetType: TARGET_TYPE, perPage: 200});
     const foreign = (fields ?? []).filter(
         (field) => field.delete_at === 0 && field.attrs?.required === true && !field.name.startsWith(FIELD_PREFIX),
     );

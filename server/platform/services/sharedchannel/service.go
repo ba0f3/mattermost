@@ -63,6 +63,9 @@ type AppIface interface {
 	AddUserToChannel(rctx request.CTX, user *model.User, channel *model.Channel, skipTeamMemberIntegrityCheck bool) (*model.ChannelMember, *model.AppError)
 	AddUserToTeamByTeamId(rctx request.CTX, teamId string, user *model.User) *model.AppError
 	RemoveUserFromChannel(rctx request.CTX, userID string, removerUserId string, channel *model.Channel) *model.AppError
+	PromoteGuestToUser(rctx request.CTX, user *model.User, requestorId string) *model.AppError
+	DemoteUserToGuest(rctx request.CTX, user *model.User) *model.AppError
+	UpdateActive(rctx request.CTX, user *model.User, active bool) (*model.User, *model.AppError)
 	PermanentDeleteChannel(rctx request.CTX, channel *model.Channel) *model.AppError
 	CreatePost(rctx request.CTX, post *model.Post, channel *model.Channel, flags model.CreatePostFlags) (savedPost *model.Post, isMemberForPreviews bool, err *model.AppError)
 	GetSystemBot(rctx request.CTX) (*model.Bot, *model.AppError)
@@ -81,6 +84,7 @@ type AppIface interface {
 	OnSharedChannelsAttachmentSyncMsg(fi *model.FileInfo, post *model.Post, rc *model.RemoteCluster) error
 	OnSharedChannelsProfileImageSyncMsg(user *model.User, rc *model.RemoteCluster) error
 	Publish(message *model.WebSocketEvent)
+	SetupBroadcastHookForChannelReadAccess(channelID string, message *model.WebSocketEvent)
 	SaveAcknowledgementForPostWithModel(rctx request.CTX, acknowledgement *model.PostAcknowledgement) (*model.PostAcknowledgement, *model.AppError)
 	DeleteAcknowledgementForPostWithModel(rctx request.CTX, acknowledgement *model.PostAcknowledgement) *model.AppError
 	SaveAcknowledgementsForPost(rctx request.CTX, postID string, userIDs []string) ([]*model.PostAcknowledgement, *model.AppError)
@@ -205,9 +209,8 @@ func (scs *Service) onClusterLeaderChange() {
 
 func (scs *Service) resume() {
 	scs.mux.Lock()
-	defer scs.mux.Unlock()
-
 	if scs.active {
+		scs.mux.Unlock()
 		return // already active
 	}
 
@@ -215,8 +218,47 @@ func (scs *Service) resume() {
 	scs.done = make(chan struct{})
 
 	go scs.syncLoop(scs.done)
+	go scs.catchUpRemotes(scs.done)
+	scs.mux.Unlock()
 
 	scs.server.Log().Debug("Shared Channel Service active")
+}
+
+// catchUpRemotes queues a sync for every online remote, since tasks queued on a previous
+// leader are lost and a leader change does not trigger onConnectionStateChange.
+// Offline remotes are synced by onConnectionStateChange when they come back online.
+// Like onConnectionStateChange, this only covers channels that already have a SharedChannelRemote
+// row; auto-invited remotes get theirs on the next channel event.
+// It stops once done is closed, so a node that loses leadership stops sending invites and queuing tasks.
+func (scs *Service) catchUpRemotes(done <-chan struct{}) {
+	filter := model.RemoteClusterQueryFilter{
+		OnlyConfirmed:  true,
+		ExcludeOffline: true,
+	}
+	remotes, err := scs.server.GetStore().RemoteCluster().GetAll(0, 999999, filter)
+	if err != nil {
+		scs.server.Log().LogM(mlog.MlvlSharedChannelServiceError, "Failed to fetch remote clusters for catch-up sync",
+			mlog.Err(err),
+		)
+		return
+	}
+
+	for _, rc := range remotes {
+		select {
+		case <-done:
+			return
+		default:
+		}
+
+		scs.SendPendingInvitesForRemote(rc)
+		scs.forceSyncForRemote(rc, true)
+		scs.scheduleGlobalUserSync(rc)
+
+		scs.server.Log().Log(mlog.LvlSharedChannelServiceDebug, "Queued catch-up sync for remote",
+			mlog.String("remote", rc.DisplayName),
+			mlog.String("remote_id", rc.RemoteId),
+		)
+	}
 }
 
 func (scs *Service) pause() {
@@ -298,6 +340,8 @@ func (scs *Service) notifyClientsForSharedChannelConverted(channel *model.Channe
 		return
 	}
 	messageWs.Add("channel", string(channelJSON))
+	// Carries the full channel, so it must not reach members the channel's policy denies.
+	scs.app.SetupBroadcastHookForChannelReadAccess(channel.Id, messageWs)
 
 	scs.app.Publish(messageWs)
 }

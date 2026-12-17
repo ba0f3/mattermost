@@ -155,13 +155,13 @@ func TestMandatoryChannelLifecycleFailureAndRetry(t *testing.T) {
 		failing := &mandatoryFailingChannelStore{ChannelStore: original.Channel(), channelID: channel.Id}
 		th.App.Srv().SetStore(&mandatoryFailingStore{Store: original, channel: failing})
 		t.Cleanup(func() { th.App.Srv().SetStore(original) })
-		_, appErr = th.App.RestoreChannel(th.Context, channel, th.BasicUser.Id)
+		_, appErr = th.App.RestoreChannel(th.Context, channel, th.BasicUser.Id, RestoreChannelOptions{})
 		require.NotNil(t, appErr)
 		channel, err := original.Channel().GetChannelOfType(RequestContextWithMaster(th.Context), channel.Id, channel.Type)
 		require.NoError(t, err)
 		require.Equal(t, deletedAt, channel.DeleteAt)
 		failing.channelID = ""
-		_, appErr = th.App.RestoreChannel(th.Context, channel, th.BasicUser.Id)
+		_, appErr = th.App.RestoreChannel(th.Context, channel, th.BasicUser.Id, RestoreChannelOptions{})
 		require.Nil(t, appErr)
 		_, err = original.Channel().GetMember(th.Context, channel.Id, user.Id)
 		require.NoError(t, err)
@@ -175,7 +175,7 @@ func TestChannelMandatoryMembershipOnImport(t *testing.T) {
 	require.Nil(t, err)
 	user := th.CreateUser(t)
 	data := []imports.UserTeamImportData{{Name: &th.BasicTeam.Name}}
-	require.Nil(t, th.App.importUserTeams(th.Context, user, &data, false))
+	require.Nil(t, th.App.importUserTeams(th.Context, user, user.Username, &data, false, false, &imports.ImportReport{}))
 	_, err = th.App.GetChannelMember(th.Context, channel.Id, user.Id)
 	require.Nil(t, err, "bulk-imported team members must join mandatory channels")
 }

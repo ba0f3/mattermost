@@ -20,6 +20,7 @@ import (
 	"github.com/mattermost/mattermost/server/public/shared/i18n"
 	"github.com/mattermost/mattermost/server/public/shared/mlog"
 	"github.com/mattermost/mattermost/server/public/shared/request"
+	putils "github.com/mattermost/mattermost/server/public/utils"
 	"github.com/mattermost/mattermost/server/v8/channels/store"
 	"github.com/mattermost/mattermost/server/v8/channels/store/sqlstore"
 )
@@ -72,6 +73,7 @@ func (a *App) JoinDefaultChannels(rctx request.CTX, teamID string, user *model.U
 		}
 	}
 
+	var adminChannels []*model.Channel
 	for _, channelName := range a.DefaultChannelNames(rctx) {
 		channel, channelErr := a.Srv().Store().Channel().GetByName(teamID, channelName, true)
 		if channelErr != nil {
@@ -93,6 +95,9 @@ func (a *App) JoinDefaultChannels(rctx request.CTX, teamID string, user *model.U
 		}
 
 		_, nErr = a.Srv().Store().Channel().SaveMember(rctx, cm)
+		if nErr == nil && shouldBeAdmin {
+			adminChannels = append(adminChannels, channel)
+		}
 		if histErr := a.Srv().Store().ChannelMemberHistory().LogJoinEvent(user.Id, channel.Id, model.GetMillis()); histErr != nil {
 			return model.NewAppError("JoinDefaultChannels", "app.channel_member_history.log_join_event.internal_error", nil, "", http.StatusInternalServerError).Wrap(histErr)
 		}
@@ -108,7 +113,12 @@ func (a *App) JoinDefaultChannels(rctx request.CTX, teamID string, user *model.U
 		message := model.NewWebSocketEvent(model.WebsocketEventUserAdded, "", channel.Id, "", nil, "")
 		message.Add("user_id", user.Id)
 		message.Add("team_id", channel.TeamId)
+		a.setupBroadcastHookForChannelReadAccess(channel.Id, message)
 		a.Publish(message)
+	}
+
+	if len(adminChannels) > 0 {
+		a.queueNewChannelAdminMissingAttributesNotice(rctx, user.Id, adminChannels...)
 	}
 
 	if nErr != nil {
@@ -189,14 +199,16 @@ func (a *App) CreateChannelWithUserAndPropertyValues(rctx request.CTX, channel *
 		return nil, model.NewAppError("CreateChannelWithUser", "app.channel.create_channel.no_team_id.app_error", nil, "", http.StatusBadRequest)
 	}
 
-	// Get total number of channels on current team
-	count, err := a.GetNumberOfChannelsOnTeam(rctx, channel.TeamId)
-	if err != nil {
-		return nil, err
-	}
+	if maxChannelsPerTeam := *a.Config().TeamSettings.MaxChannelsPerTeam; maxChannelsPerTeam > 0 {
+		// Get total number of channels on current team
+		count, err := a.GetNumberOfChannelsOnTeam(rctx, channel.TeamId)
+		if err != nil {
+			return nil, err
+		}
 
-	if int64(count+1) > *a.Config().TeamSettings.MaxChannelsPerTeam {
-		return nil, model.NewAppError("CreateChannelWithUser", "api.channel.create_channel.max_channel_limit.app_error", map[string]any{"MaxChannelsPerTeam": *a.Config().TeamSettings.MaxChannelsPerTeam}, "", http.StatusBadRequest)
+		if int64(count+1) > maxChannelsPerTeam {
+			return nil, model.NewAppError("CreateChannelWithUser", "api.channel.create_channel.max_channel_limit.app_error", map[string]any{"MaxChannelsPerTeam": maxChannelsPerTeam}, "", http.StatusBadRequest)
+		}
 	}
 
 	channel.CreatorId = userID
@@ -370,6 +382,10 @@ func (a *App) CreateChannel(rctx request.CTX, channel *model.Channel, addMember 
 		return nil, err
 	}
 
+	if addMember {
+		a.queueNewChannelAdminMissingAttributesNotice(rctx, channel.CreatorId, sc)
+	}
+
 	if sc.IsSpace() {
 		return sc, nil
 	}
@@ -399,7 +415,7 @@ func (a *App) setChannelPropertyValuesOnCreate(rctx request.CTX, channel *model.
 		value.UpdatedBy = channel.CreatorId
 	}
 
-	_, appErr := a.UpsertPropertyValues(rctx, values, model.PropertyFieldObjectTypeChannel, channel.Id, "")
+	_, appErr := a.UpsertPropertyValues(rctxWithSessionCallerID(rctx), values, model.PropertyFieldObjectTypeChannel, channel.Id, "")
 	if appErr == nil {
 		return nil
 	}
@@ -761,7 +777,7 @@ func (a *App) createGroupChannel(rctx request.CTX, userIDs []string, creatorID s
 		} else {
 			// if we could successfully share the channel, we invite
 			// the remotes involved to it
-			if sc, _ := a.getSharedChannelsService(false); sc != nil {
+			if sc, _ := a.getSharedChannelsService(); sc != nil {
 				for remoteID := range remoteIDs {
 					rc, err := a.Srv().Store().RemoteCluster().Get(remoteID, false)
 					if err != nil {
@@ -968,9 +984,53 @@ func (a *App) UpdateChannelScheme(rctx request.CTX, channel *model.Channel) (*mo
 	return a.UpdateChannel(rctx, oldChannel)
 }
 
-func (a *App) UpdateChannelPrivacy(rctx request.CTX, oldChannel *model.Channel, user *model.User) (*model.Channel, *model.AppError) {
+// UpdateChannelPrivacyOptions are what a person's privacy change carries beyond
+// the channel itself. The zero value is a machine path: no values, nothing asked.
+type UpdateChannelPrivacyOptions struct {
+	// PropertyValues are channel attribute values to store before the channel
+	// becomes private.
+	PropertyValues []model.PropertyValuePatchItem
+	// ByPerson marks a request made by a person, who is asked for the required
+	// attribute values the channel lacks when it becomes private.
+	ByPerson bool
+	// WasPrivate is true when the stored channel is already private, so the
+	// request changes nothing a required attribute could gate. The handlers set
+	// the new type on the channel before calling, so the stored one is passed.
+	WasPrivate bool
+}
+
+// UpdateChannelPrivacy saves the type that oldChannel already carries. When a
+// person makes a public channel private, the required attributes they can set
+// must have a value, supplied in opts, first: they are stored before the channel
+// changes, so a missing or invalid value leaves it public. Values already
+// written are kept if a later step fails; they are valid for the channel either
+// way, so that is harmless.
+func (a *App) UpdateChannelPrivacy(rctx request.CTX, oldChannel *model.Channel, user *model.User, opts UpdateChannelPrivacyOptions) (*model.Channel, *model.AppError) {
 	if oldChannel.IsSpace() {
 		return nil, model.NewAppError("UpdateChannelPrivacy", "app.channel.update_channel_privacy.space.app_error", nil, "", http.StatusBadRequest)
+	}
+
+	var skipped []*model.PropertyField
+	if opts.ByPerson && !opts.WasPrivate && oldChannel.Type == model.ChannelTypePrivate {
+		// Local mode has no user, and its values are stamped with none, as the
+		// property API stamps them.
+		userID := rctx.Session().UserId
+		if userID == "" && user != nil {
+			userID = user.Id
+		}
+		actorID := requiredChannelAttributeActorID(rctx, userID)
+
+		resolution, err := a.resolveRequiredChannelAttributes(rctx, actorID, oldChannel, false, opts.PropertyValues)
+		if err != nil {
+			return nil, model.AsAppError(err)
+		}
+		if len(resolution.Missing) > 0 {
+			return nil, model.NewAppError("UpdateChannelPrivacy", "api.channel.create_channel.missing_required_attributes.app_error", nil, "", http.StatusBadRequest)
+		}
+		if err := a.writeChannelAttributeValues(rctx, oldChannel, userID, resolution.ValuesToWrite); err != nil {
+			return nil, model.AsAppError(err)
+		}
+		skipped = resolution.Skipped
 	}
 
 	wasDiscoverable := oldChannel.Discoverable
@@ -1025,6 +1085,10 @@ func (a *App) UpdateChannelPrivacy(rctx request.CTX, oldChannel *model.Channel, 
 	messageWs.Add("channel_type", string(channel.Type))
 	a.Publish(messageWs)
 
+	if len(skipped) > 0 {
+		a.notifyChannelAdminsOfMissingRequiredAttributes(rctx, channel)
+	}
+
 	return channel, nil
 }
 
@@ -1065,9 +1129,42 @@ func (a *App) postChannelPrivacyMessage(rctx request.CTX, user *model.User, chan
 	return nil
 }
 
-func (a *App) RestoreChannel(rctx request.CTX, channel *model.Channel, userID string) (*model.Channel, *model.AppError) {
+// RestoreChannelOptions are what a person's unarchive carries beyond the channel
+// itself. The zero value is a machine path: no values, nothing asked.
+type RestoreChannelOptions struct {
+	// PropertyValues are channel attribute values to store before the channel
+	// is restored.
+	PropertyValues []model.PropertyValuePatchItem
+	// ByPerson marks a request made by a person, who is asked for the required
+	// attribute values the channel lacks when it comes back.
+	ByPerson bool
+}
+
+// RestoreChannel unarchives channel. When a person restores it, the required
+// attributes they can set must have a value, supplied in opts, first: they are
+// stored while the channel is still archived, so a failed write restores
+// nothing. A plugin veto after that write leaves the values on the archived
+// channel.
+func (a *App) RestoreChannel(rctx request.CTX, channel *model.Channel, userID string, opts RestoreChannelOptions) (*model.Channel, *model.AppError) {
 	if channel.DeleteAt == 0 {
 		return nil, model.NewAppError("restoreChannel", "api.channel.restore_channel.restored.app_error", nil, "", http.StatusBadRequest)
+	}
+
+	var skipped []*model.PropertyField
+	if opts.ByPerson && !channel.IsSpace() {
+		actorID := requiredChannelAttributeActorID(rctx, userID)
+
+		resolution, err := a.resolveRequiredChannelAttributes(rctx, actorID, channel, false, opts.PropertyValues)
+		if err != nil {
+			return nil, model.AsAppError(err)
+		}
+		if len(resolution.Missing) > 0 {
+			return nil, model.NewAppError("RestoreChannel", "api.channel.create_channel.missing_required_attributes.app_error", nil, "", http.StatusBadRequest)
+		}
+		if err := a.writeChannelAttributeValues(rctx, channel, userID, resolution.ValuesToWrite); err != nil {
+			return nil, model.AsAppError(err)
+		}
+		skipped = resolution.Skipped
 	}
 
 	// Space backing channels are internal; plugin ChannelWillBeRestored hooks are skipped.
@@ -1109,6 +1206,10 @@ func (a *App) RestoreChannel(rctx request.CTX, channel *model.Channel, userID st
 	}
 	message.Add("channel_id", channel.Id)
 	a.Publish(message)
+
+	if len(skipped) > 0 {
+		a.notifyChannelAdminsOfMissingRequiredAttributes(rctx, channel)
+	}
 
 	var user *model.User
 	if userID != "" {
@@ -1546,7 +1647,23 @@ func buildChannelModerations(rctx request.CTX, channelType model.ChannelType, me
 // This is the public API used by REST endpoints and plugins.
 // It enforces strict validation requiring either SchemeUser or SchemeGuest to be true.
 func (a *App) UpdateChannelMemberRoles(rctx request.CTX, channelID string, userID string, newRoles string) (*model.ChannelMember, *model.AppError) {
-	return a.updateChannelMemberRolesInternal(rctx, channelID, userID, newRoles, false)
+	updated, _, err := a.updateChannelMemberRolesInternal(rctx, channelID, userID, newRoles, false)
+	return updated, err
+}
+
+// UpdateChannelMemberRolesAndNotifyNewAdmin is UpdateChannelMemberRoles for a
+// person changing roles through the REST API: a member it makes channel admin is
+// told which required channel attribute values the channel still lacks. Plugins,
+// bulk import and membership sync call UpdateChannelMemberRoles and stay quiet.
+func (a *App) UpdateChannelMemberRolesAndNotifyNewAdmin(rctx request.CTX, channelID string, userID string, newRoles string) (*model.ChannelMember, error) {
+	updated, promoted, err := a.updateChannelMemberRolesInternal(rctx, channelID, userID, newRoles, false)
+	if err != nil {
+		return nil, err
+	}
+	if promoted {
+		a.queueNewChannelAdminMissingAttributesNoticeByID(rctx, userID, channelID)
+	}
+	return updated, nil
 }
 
 // updateChannelMemberRolesInternal is the internal implementation of UpdateChannelMemberRoles.
@@ -1557,16 +1674,19 @@ func (a *App) UpdateChannelMemberRoles(rctx request.CTX, channelID string, userI
 // that members must have a base scheme role. When true (bulk import only), this validation
 // is skipped to support the two-phase import pattern where explicit roles are set first,
 // then scheme roles are set via UpdateChannelMemberSchemeRoles immediately after.
-func (a *App) updateChannelMemberRolesInternal(rctx request.CTX, channelID string, userID string, newRoles string, allowSchemeUserUnset bool) (*model.ChannelMember, *model.AppError) {
+//
+// promoted reports whether the update made the member channel admin.
+func (a *App) updateChannelMemberRolesInternal(rctx request.CTX, channelID string, userID string, newRoles string, allowSchemeUserUnset bool) (*model.ChannelMember, bool, *model.AppError) {
 	var member *model.ChannelMember
 	var err *model.AppError
 	if member, err = a.GetChannelMember(rctx, channelID, userID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	wasSchemeAdmin := member.SchemeAdmin
 
 	schemeGuestRole, schemeUserRole, schemeAdminRole, err := a.GetSchemeRolesForChannel(rctx, channelID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	prevSchemeGuestValue := member.SchemeGuest
@@ -1581,13 +1701,13 @@ func (a *App) updateChannelMemberRolesInternal(rctx request.CTX, channelID strin
 		role, err = a.GetRoleByName(rctx, roleName)
 		if err != nil {
 			err.StatusCode = http.StatusBadRequest
-			return nil, err
+			return nil, false, err
 		}
 
 		if !role.SchemeManaged {
 			if model.IsBuiltInRole(roleName) && !model.IsChannelScopedBuiltInRole(roleName) {
 				err = model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.scheme_role.app_error", nil, "role_name="+roleName, http.StatusBadRequest)
-				return nil, err
+				return nil, false, err
 			}
 			newExplicitRoles = append(newExplicitRoles, roleName)
 		} else {
@@ -1601,51 +1721,76 @@ func (a *App) updateChannelMemberRolesInternal(rctx request.CTX, channelID strin
 				member.SchemeGuest = true
 			default:
 				// If not part of the scheme for this channel, then it is not allowed to apply it as an explicit role.
-				return nil, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.scheme_role.app_error", nil, "role_name="+roleName, http.StatusBadRequest)
+				return nil, false, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.scheme_role.app_error", nil, "role_name="+roleName, http.StatusBadRequest)
 			}
 		}
 	}
 
 	if member.SchemeUser && member.SchemeGuest {
-		return nil, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.guest_and_user.app_error", nil, "", http.StatusBadRequest)
+		return nil, false, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.guest_and_user.app_error", nil, "", http.StatusBadRequest)
 	}
 
 	if member.SchemeGuest && member.SchemeAdmin {
-		return nil, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.guest_and_admin.app_error", nil, "", http.StatusBadRequest)
+		return nil, false, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.guest_and_admin.app_error", nil, "", http.StatusBadRequest)
 	}
 
 	if prevSchemeGuestValue != member.SchemeGuest {
-		return nil, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.changing_guest_role.app_error", nil, "", http.StatusBadRequest)
+		return nil, false, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.changing_guest_role.app_error", nil, "", http.StatusBadRequest)
 	}
 
 	// Validate that the member has a base scheme role (SchemeUser or SchemeGuest).
 	// This ensures members always have the minimum required permissions.
 	// Bulk import operations may skip this validation temporarily.
 	if !allowSchemeUserUnset && !member.SchemeGuest && !member.SchemeUser {
-		return nil, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.unset_user_scheme.app_error", nil, "", http.StatusBadRequest)
+		return nil, false, model.NewAppError("UpdateChannelMemberRoles", "api.channel.update_channel_member_roles.unset_user_scheme.app_error", nil, "", http.StatusBadRequest)
 	}
 
 	member.ExplicitRoles = strings.Join(newExplicitRoles, " ")
 
-	return a.updateChannelMember(rctx, member)
+	updated, err := a.updateChannelMember(rctx, member)
+	if err != nil {
+		return nil, false, err
+	}
+	return updated, !wasSchemeAdmin && updated.SchemeAdmin, nil
 }
 
+// UpdateChannelMemberSchemeRoles sets a channel member's scheme roles.
 func (a *App) UpdateChannelMemberSchemeRoles(rctx request.CTX, channelID string, userID string, isSchemeGuest bool, isSchemeUser bool, isSchemeAdmin bool) (*model.ChannelMember, *model.AppError) {
-	member, err := a.GetChannelMember(rctx, channelID, userID)
+	updated, _, err := a.updateChannelMemberSchemeRoles(rctx, channelID, userID, isSchemeGuest, isSchemeUser, isSchemeAdmin)
+	return updated, model.AsAppError(err)
+}
+
+// UpdateChannelMemberSchemeRolesAndNotifyNewAdmin is UpdateChannelMemberSchemeRoles
+// for a person changing roles through the REST API; see
+// UpdateChannelMemberRolesAndNotifyNewAdmin.
+func (a *App) UpdateChannelMemberSchemeRolesAndNotifyNewAdmin(rctx request.CTX, channelID string, userID string, isSchemeGuest bool, isSchemeUser bool, isSchemeAdmin bool) (*model.ChannelMember, error) {
+	updated, promoted, err := a.updateChannelMemberSchemeRoles(rctx, channelID, userID, isSchemeGuest, isSchemeUser, isSchemeAdmin)
 	if err != nil {
 		return nil, err
 	}
+	if promoted {
+		a.queueNewChannelAdminMissingAttributesNoticeByID(rctx, userID, channelID)
+	}
+	return updated, nil
+}
+
+func (a *App) updateChannelMemberSchemeRoles(rctx request.CTX, channelID string, userID string, isSchemeGuest bool, isSchemeUser bool, isSchemeAdmin bool) (*model.ChannelMember, bool, error) {
+	member, err := a.GetChannelMember(rctx, channelID, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	wasSchemeAdmin := member.SchemeAdmin
 
 	if member.SchemeGuest {
-		return nil, model.NewAppError("UpdateChannelMemberSchemeRoles", "api.channel.update_channel_member_roles.guest.app_error", nil, "", http.StatusBadRequest)
+		return nil, false, model.NewAppError("UpdateChannelMemberSchemeRoles", "api.channel.update_channel_member_roles.guest.app_error", nil, "", http.StatusBadRequest)
 	}
 
 	if isSchemeGuest {
-		return nil, model.NewAppError("UpdateChannelMemberSchemeRoles", "api.channel.update_channel_member_roles.user_and_guest.app_error", nil, "", http.StatusBadRequest)
+		return nil, false, model.NewAppError("UpdateChannelMemberSchemeRoles", "api.channel.update_channel_member_roles.user_and_guest.app_error", nil, "", http.StatusBadRequest)
 	}
 
 	if !isSchemeUser {
-		return nil, model.NewAppError("UpdateChannelMemberSchemeRoles", "api.channel.update_channel_member_roles.unset_user_scheme.app_error", nil, "", http.StatusBadRequest)
+		return nil, false, model.NewAppError("UpdateChannelMemberSchemeRoles", "api.channel.update_channel_member_roles.unset_user_scheme.app_error", nil, "", http.StatusBadRequest)
 	}
 
 	member.SchemeAdmin = isSchemeAdmin
@@ -1657,7 +1802,11 @@ func (a *App) UpdateChannelMemberSchemeRoles(rctx request.CTX, channelID string,
 		member.ExplicitRoles = removeRoles([]string{model.ChannelGuestRoleId, model.ChannelUserRoleId, model.ChannelAdminRoleId}, member.ExplicitRoles)
 	}
 
-	return a.updateChannelMember(rctx, member)
+	updated, err := a.updateChannelMember(rctx, member)
+	if err != nil {
+		return nil, false, err
+	}
+	return updated, !wasSchemeAdmin && updated.SchemeAdmin, nil
 }
 
 func (a *App) UpdateChannelMemberNotifyProps(rctx request.CTX, data map[string]string, channelID string, userID string) (*model.ChannelMember, *model.AppError) {
@@ -1963,11 +2112,10 @@ func (a *App) DeleteChannel(rctx request.CTX, channel *model.Channel, userID str
 		return model.NewAppError("DeleteChannel", "app.post_persistent_notification.delete_by_channel.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
 
-	// Archiving a channel tears down the membership policy attached to it.
-	// If the channel is later restored the admin can re-apply policies;
-	// leaving the policy row behind would otherwise keep the sync job
-	// processing an archived channel.
-	a.cleanupChannelAccessControlPolicy(rctx, channel)
+	// The channel's policy outlives the archive: an archived channel stays readable,
+	// so its read rules must keep applying, and a restore brings the policy back with
+	// the channel. The membership sync skips archived channels. Only a permanent
+	// delete removes the policy row.
 
 	a.Srv().Platform().InvalidateCacheForChannel(channel)
 
@@ -1995,8 +2143,7 @@ func (a *App) addUserToChannel(rctx request.CTX, user *model.User, channel *mode
 
 	channelMember, nErr := a.Srv().Store().Channel().GetMember(rctx, channel.Id, user.Id)
 	if nErr != nil {
-		var nfErr *store.ErrNotFound
-		if !errors.As(nErr, &nfErr) {
+		if _, ok := errors.AsType[*store.ErrNotFound](nErr); !ok {
 			return nil, model.NewAppError("AddUserToChannel", "app.channel.get_member.app_error", nil, "", http.StatusInternalServerError).Wrap(nErr)
 		}
 	} else {
@@ -2124,6 +2271,7 @@ func (a *App) AddUserToChannel(rctx request.CTX, user *model.User, channel *mode
 	message := model.NewWebSocketEvent(model.WebsocketEventUserAdded, "", channel.Id, "", map[string]bool{user.Id: true}, "")
 	message.Add("user_id", user.Id)
 	message.Add("team_id", channel.TeamId)
+	a.setupBroadcastHookForChannelReadAccess(channel.Id, message)
 	a.Publish(message)
 
 	userMessage := model.NewWebSocketEvent(model.WebsocketEventUserAdded, "", channel.Id, user.Id, nil, "")
@@ -2147,8 +2295,7 @@ type ChannelMemberOpts struct {
 // AddChannelMember adds a user to a channel. It is a wrapper over AddUserToChannel.
 func (a *App) AddChannelMember(rctx request.CTX, userID string, channel *model.Channel, opts ChannelMemberOpts) (*model.ChannelMember, *model.AppError) {
 	if member, err := a.Srv().Store().Channel().GetMember(rctx, channel.Id, userID); err != nil {
-		var nfErr *store.ErrNotFound
-		if !errors.As(err, &nfErr) {
+		if _, ok := errors.AsType[*store.ErrNotFound](err); !ok {
 			return nil, model.NewAppError("AddChannelMember", "app.channel.get_member.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 		}
 	} else {
@@ -2430,6 +2577,23 @@ func (s *Server) getChannel(rctx request.CTX, channelID string) (*model.Channel,
 	return channel, nil
 }
 
+// isDirectChannelOnMaster answers whether a channel is a DM or GM from the
+// primary, bypassing the channel cache. GetChannel reads a replica and caches
+// the row, so right after a type change it can report and keep the old type.
+func (a *App) isDirectChannelOnMaster(rctx request.CTX, channelID string) (bool, error) {
+	// The common case after a conversion is a private channel, so those come first.
+	for _, channelType := range []model.ChannelType{model.ChannelTypePrivate, model.ChannelTypeOpen, model.ChannelTypeGroup, model.ChannelTypeDirect} {
+		_, err := a.Srv().Store().Channel().GetChannelOfType(rctx, channelID, channelType)
+		if err == nil {
+			return channelType == model.ChannelTypeGroup || channelType == model.ChannelTypeDirect, nil
+		}
+		if _, ok := errors.AsType[*store.ErrNotFound](err); !ok {
+			return false, err
+		}
+	}
+	return false, model.NewAppError("isDirectChannelOnMaster", "app.channel.get.existing.app_error", map[string]any{"channel_id": channelID}, "", http.StatusNotFound)
+}
+
 func (a *App) GetChannels(rctx request.CTX, channelIDs []string) ([]*model.Channel, *model.AppError) {
 	channels, err := a.Srv().Store().Channel().GetMany(channelIDs, true)
 	if err != nil {
@@ -2567,6 +2731,8 @@ func (a *App) GetChannelsForTeamForUser(rctx request.CTX, teamID string, userID 
 			mlog.Err(appErr),
 		)
 	}
+
+	channels = a.FilterChannelListByReadAccess(rctx, userID, channels)
 	return channels, nil
 }
 
@@ -2629,8 +2795,48 @@ func (a *App) GetAllChannelsCount(rctx request.CTX, opts model.ChannelSearchOpts
 	return count, nil
 }
 
+func (a *App) fillChannelPage(rctx request.CTX, userID string, offset, limit int, fetch func(offset, limit int) (model.ChannelList, error)) (model.ChannelList, error) {
+	if !a.ChannelAccessEnforcementActive() {
+		return fetch(offset, limit)
+	}
+
+	kept, truncated, err := putils.FetchUntil(offset, limit,
+		func(from int) ([]*model.Channel, error) {
+			page, err := fetch(from, limit)
+			if err == nil {
+				a.PrepareChannelReadAccess(rctx, userID, page)
+			}
+			return page, err
+		},
+		func(channel *model.Channel) bool {
+			return a.HasChannelReadAccess(rctx, userID, channel)
+		},
+		// FetchUntil hands advance only the page it just read, so the offset has to
+		// accumulate here rather than being derived from the cursor.
+		func(page []*model.Channel) int {
+			offset += len(page)
+			return offset
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		rctx.Logger().Warn("Gave up filling a page of channels; the policy denies most of what this query returns",
+			mlog.String("user_id", userID),
+			mlog.Int("rounds", putils.FetchUntilMaxRounds),
+		)
+	}
+
+	return kept, nil
+}
+
 func (a *App) GetDeletedChannels(rctx request.CTX, teamID string, offset int, limit int, userID string, skipTeamMembershipCheck bool) (model.ChannelList, *model.AppError) {
-	list, err := a.Srv().Store().Channel().GetDeleted(teamID, offset, limit, userID, skipTeamMembershipCheck)
+	// An archived channel keeps its policy, so its read rules hide it here as they
+	// would while it was active.
+	list, err := a.fillChannelPage(rctx, userID, offset, limit, func(off, lim int) (model.ChannelList, error) {
+		return a.Srv().Store().Channel().GetDeleted(teamID, off, lim, userID, skipTeamMembershipCheck)
+	})
 	if err != nil {
 		var nfErr *store.ErrNotFound
 		switch {
@@ -2645,7 +2851,9 @@ func (a *App) GetDeletedChannels(rctx request.CTX, teamID string, offset int, li
 }
 
 func (a *App) GetChannelsUserNotIn(rctx request.CTX, teamID string, userID string, offset int, limit int) (model.ChannelList, *model.AppError) {
-	channels, err := a.Srv().Store().Channel().GetMoreChannels(teamID, userID, offset, limit)
+	channels, err := a.fillChannelPage(rctx, userID, offset, limit, func(off, lim int) (model.ChannelList, error) {
+		return a.Srv().Store().Channel().GetMoreChannels(teamID, userID, off, lim)
+	})
 	if err != nil {
 		return nil, model.NewAppError("GetChannelsUserNotIn", "app.channel.get_more_channels.get.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
@@ -2653,6 +2861,13 @@ func (a *App) GetChannelsUserNotIn(rctx request.CTX, teamID string, userID strin
 }
 
 func (a *App) GetPublicChannelsByIdsForTeam(rctx request.CTX, teamID string, channelIDs []string) (model.ChannelList, *model.AppError) {
+	channels, err := a.GetPublicChannelsByIdsForTeamForUser(rctx, teamID, rctx.Session().UserId, channelIDs)
+	return channels, model.AsAppError(err)
+}
+
+// GetPublicChannelsByIdsForTeamForUser returns the team's active public channels among channelIDs
+// that userID may read under access control policies. It returns a 404 when nothing matches.
+func (a *App) GetPublicChannelsByIdsForTeamForUser(rctx request.CTX, teamID, userID string, channelIDs []string) (model.ChannelList, error) {
 	list, err := a.Srv().Store().Channel().GetPublicChannelsByIdsForTeam(teamID, channelIDs)
 	if err != nil {
 		var nfErr *store.ErrNotFound
@@ -2664,11 +2879,13 @@ func (a *App) GetPublicChannelsByIdsForTeam(rctx request.CTX, teamID string, cha
 		}
 	}
 
-	return list, nil
+	return a.FilterChannelListByReadAccess(WithChannelAccessMemo(rctx), userID, list), nil
 }
 
 func (a *App) GetPublicChannelsForTeam(rctx request.CTX, teamID string, offset int, limit int) (model.ChannelList, *model.AppError) {
-	list, err := a.Srv().Store().Channel().GetPublicChannelsForTeam(teamID, offset, limit)
+	list, err := a.fillChannelPage(rctx, rctx.Session().UserId, offset, limit, func(off, lim int) (model.ChannelList, error) {
+		return a.Srv().Store().Channel().GetPublicChannelsForTeam(teamID, off, lim)
+	})
 	if err != nil {
 		return nil, model.NewAppError("GetPublicChannelsForTeam", "app.channel.get_public_channels.get.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
@@ -3252,9 +3469,11 @@ func (a *App) removeUserFromChannel(rctx request.CTX, userIDToRemove string, rem
 	message := model.NewWebSocketEvent(model.WebsocketEventUserRemoved, "", channel.Id, "", nil, "")
 	message.Add("user_id", userIDToRemove)
 	message.Add("remover_id", removerUserId)
+	a.setupBroadcastHookForChannelReadAccess(channel.Id, message)
 	a.Publish(message)
 
-	// because the removed user no longer belongs to the channel we need to send a separate websocket event
+	// because the removed user no longer belongs to the channel we need to send a separate websocket event.
+	// Not gated on channel_read_access: it is how their client drops the channel.
 	userMsg := model.NewWebSocketEvent(model.WebsocketEventUserRemoved, "", "", userIDToRemove, nil, "")
 	userMsg.Add("channel_id", channel.Id)
 	userMsg.Add("remover_id", removerUserId)
@@ -3514,6 +3733,8 @@ func (a *App) markChannelAsUnreadFromPostCRTUnsupported(rctx request.CTX, postID
 			message := model.NewWebSocketEvent(model.WebsocketEventThreadUpdated, channel.TeamId, "", userID, nil, "")
 			message.Add("thread", string(payload))
 			a.markPostDeliveryForBroadcast(rctx, message, thread.Post)
+			// Carries the thread's root post, so it must not reach a user the channel's policy denies.
+			a.setupBroadcastHookForChannelReadAccess(channel.Id, message)
 			a.Publish(message)
 		}
 	}
@@ -3557,6 +3778,7 @@ func (a *App) AutocompleteChannels(rctx request.CTX, userID, term string) (model
 	if appErr != nil {
 		return nil, appErr
 	}
+	channelList, _ = a.FilterChannelListWithTeamDataByReadAccess(rctx, userID, channelList)
 	return channelList, nil
 }
 
@@ -3573,6 +3795,8 @@ func (a *App) AutocompleteChannelsForTeam(rctx request.CTX, teamID, userID, term
 	if err != nil {
 		return nil, model.NewAppError("AutocompleteChannels", "app.channel.search.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
+
+	channelList = a.FilterChannelListByReadAccess(rctx, userID, channelList)
 
 	return a.FilterChannelListForUserVisibility(rctx, channelList, userID)
 }
@@ -3591,6 +3815,8 @@ func (a *App) AutocompleteChannelsForTeamFiltered(rctx request.CTX, teamID, user
 		return nil, model.NewAppError("AutocompleteChannelsForTeamFiltered", "app.channel.search.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
 
+	channelList = a.FilterChannelListByReadAccess(rctx, userID, channelList)
+
 	return a.FilterChannelListForUserVisibility(rctx, channelList, userID)
 }
 
@@ -3604,7 +3830,7 @@ func (a *App) AutocompleteChannelsForSearch(rctx request.CTX, teamID string, use
 		return nil, model.NewAppError("AutocompleteChannelsForSearch", "app.channel.search.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
 
-	return channelList, nil
+	return a.FilterChannelListByReadAccess(rctx, userID, channelList), nil
 }
 
 // SearchAllChannels returns a list of channels, the total count of the results of the search (if the paginate search option is true), and an error.
@@ -3654,6 +3880,9 @@ func (a *App) SearchChannels(rctx request.CTX, teamID string, term string) (mode
 		return nil, model.NewAppError("SearchChannels", "app.channel.search.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
 
+	// No userID parameter; every caller of this is session-driven.
+	channelList = a.FilterChannelListByReadAccess(rctx, rctx.Session().UserId, channelList)
+
 	// Hydrate policy actions so search results carry the same action map as the
 	// bootstrap channel list; otherwise a search would overwrite a hydrated
 	// channel in the frontend store with an unhydrated copy. No-op without a
@@ -3677,6 +3906,8 @@ func (a *App) SearchChannelsForUser(rctx request.CTX, userID, teamID, term strin
 	if err != nil {
 		return nil, model.NewAppError("SearchChannelsForUser", "app.channel.search.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
+
+	channelList = a.FilterChannelListByReadAccess(rctx, userID, channelList)
 
 	// Hydrate policy actions so search results carry the same action map as the
 	// bootstrap channel list; otherwise a search would overwrite a hydrated
@@ -3724,6 +3955,19 @@ func (a *App) MarkTeamChannelsAndThreadsViewed(rctx request.CTX, teamID string, 
 	channelsToView, channelsToClearPushNotifications, times, err := a.Srv().Store().Channel().GetTeamChannelsWithUnreadAndMentions(rctx, teamID, userID, user.NotifyProps)
 	if err != nil {
 		return nil, model.NewAppError("MarkTeamChannelsAndThreadsViewed", "app.channel.get_channels_by_team_with_unreads_and_with_mentions.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
+	}
+
+	// Dropping a hidden channel here leaves its unread and mention counts intact, so
+	// they are waiting when access returns. times feeds the thread update, the
+	// websocket payload and the response, so filtering it covers all three.
+	if a.ChannelAccessEnforcementActive() {
+		channelsToView = a.FilterChannelIDsByReadAccess(rctx, userID, channelsToView)
+		channelsToClearPushNotifications = a.FilterChannelIDsByReadAccess(rctx, userID, channelsToClearPushNotifications)
+		for channelID := range times {
+			if !a.HasChannelReadAccessByID(rctx, userID, channelID) {
+				delete(times, channelID)
+			}
+		}
 	}
 
 	// times already contains every channel the user belongs to in this team, including
@@ -4163,7 +4407,12 @@ func (a *App) GetPinnedPosts(rctx request.CTX, channelID string) (*model.PostLis
 		return nil, model.NewAppError("GetPinnedPosts", "app.channel.pinned_posts.app_error", nil, "", http.StatusInternalServerError).Wrap(err)
 	}
 
-	if appErr := a.filterInaccessiblePosts(posts, filterPostOptions{assumeSortedCreatedAt: true}); appErr != nil {
+	posts, appErr := a.revealBurnOnReadPostsForUser(rctx, posts, rctx.Session().UserId)
+	if appErr != nil {
+		return nil, appErr
+	}
+
+	if appErr = a.filterInaccessiblePosts(posts, filterPostOptions{assumeSortedCreatedAt: true}); appErr != nil {
 		return nil, appErr
 	}
 
@@ -4473,13 +4722,29 @@ func (a *App) ConvertGroupMessageToChannel(rctx request.CTX, convertedByUserId s
 	toUpdate.Name = gmConversionRequest.Name
 	toUpdate.DisplayName = gmConversionRequest.DisplayName
 
-	updatedChannel, appErr := a.UpdateChannel(rctx, toUpdate)
-	if appErr != nil {
-		return nil, appErr
+	// The converter becomes the channel's admin, so the values are checked as for
+	// a channel about to be created in the chosen team.
+	resolution, err := a.resolveRequiredChannelAttributes(rctx, convertedByUserId, toUpdate, true, gmConversionRequest.PropertyValues)
+	if err != nil {
+		return nil, model.AsAppError(err)
+	}
+	if len(resolution.Missing) > 0 {
+		return nil, model.NewAppError("ConvertGroupMessageToChannel", "api.channel.create_channel.missing_required_attributes.app_error", nil, "", http.StatusBadRequest)
 	}
 
-	a.Srv().Platform().InvalidateCacheForChannel(originalChannel)
+	// Only a value write can fail after the role change, so the converter's role
+	// is only remembered when there is something to write.
+	converterWasAdmin := false
+	if len(resolution.ValuesToWrite) > 0 {
+		converter, memberErr := a.GetChannelMember(rctx, gmConversionRequest.ChannelID, convertedByUserId)
+		if memberErr != nil {
+			return nil, memberErr
+		}
+		converterWasAdmin = converter.SchemeAdmin
+	}
 
+	// Loaded before anything changes, so a failed lookup leaves the group message
+	// as it was and the conversion can be retried.
 	users, appErr := a.GetUsersInChannelPage(&model.UserGetOptions{
 		InChannelId: gmConversionRequest.ChannelID,
 		Page:        0,
@@ -4489,16 +4754,99 @@ func (a *App) ConvertGroupMessageToChannel(rctx request.CTX, convertedByUserId s
 		return nil, appErr
 	}
 
-	_ = a.setSidebarCategoriesForConvertedGroupMessage(rctx, gmConversionRequest, users)
-	_ = a.postMessageForConvertGroupMessageToChannel(rctx, gmConversionRequest.ChannelID, convertedByUserId, users)
+	// The write has to follow the type change, so a value the write would refuse
+	// is refused now, while nothing has been published yet. The checks read what
+	// the group message already holds, which conversion rewrites, from the
+	// primary like the write.
+	if err = a.validateChannelAttributeValues(RequestContextWithMaster(rctx), originalChannel, convertedByUserId, resolution.ValuesToWrite); err != nil {
+		return nil, model.AsAppError(err)
+	}
 
-	// the user conversion the GM becomes the channel admin.
-	_, appErr = a.UpdateChannelMemberSchemeRoles(rctx, gmConversionRequest.ChannelID, convertedByUserId, false, true, true)
+	updatedChannel, appErr := a.UpdateChannel(rctx, toUpdate)
 	if appErr != nil {
 		return nil, appErr
 	}
 
+	a.Srv().Platform().InvalidateCacheForChannel(originalChannel)
+
+	// the user conversion the GM becomes the channel admin.
+	_, promoted, err := a.updateChannelMemberSchemeRoles(rctx, gmConversionRequest.ChannelID, convertedByUserId, false, true, true)
+	appErr = model.AsAppError(err)
+	if appErr != nil {
+		if !a.requiredChannelAttributesEnabled() {
+			// As before required attributes existed: the channel stays converted.
+			a.finishGroupMessageConversion(rctx, convertedByUserId, gmConversionRequest, users)
+			return nil, appErr
+		}
+		a.revertConvertedGroupMessage(rctx, originalChannel, updatedChannel, nil, appErr)
+		return nil, appErr
+	}
+
+	// The value write is refused on a group message, so it follows the type change.
+	// On the primary: the direct-channel check in the write must not see a replica
+	// that hasn't caught up with the type change.
+	appErr = model.AsAppError(a.writeChannelAttributeValues(RequestContextWithMaster(rctx), updatedChannel, convertedByUserId, resolution.ValuesToWrite))
+	if appErr != nil {
+		a.revertConvertedGroupMessage(rctx, originalChannel, updatedChannel, &channelRoleRestore{userID: convertedByUserId, wasAdmin: converterWasAdmin}, appErr)
+		return nil, appErr
+	}
+
+	if promoted {
+		// Only now, so the message doesn't list a value that was just written.
+		a.queueNewChannelAdminMissingAttributesNoticeByID(rctx, convertedByUserId, gmConversionRequest.ChannelID)
+	}
+
+	a.finishGroupMessageConversion(rctx, convertedByUserId, gmConversionRequest, users)
+
 	return updatedChannel, nil
+}
+
+// finishGroupMessageConversion puts the converted channel in its members'
+// sidebars and posts the conversion message.
+func (a *App) finishGroupMessageConversion(rctx request.CTX, convertedByUserId string, gmConversionRequest *model.GroupMessageConversionRequestBody, users []*model.User) {
+	_ = a.setSidebarCategoriesForConvertedGroupMessage(rctx, gmConversionRequest, users)
+	_ = a.postMessageForConvertGroupMessageToChannel(rctx, gmConversionRequest.ChannelID, convertedByUserId, users)
+}
+
+// channelRoleRestore is the admin role a member had before a conversion changed it.
+type channelRoleRestore struct {
+	userID   string
+	wasAdmin bool
+}
+
+// revertConvertedGroupMessage puts a channel that was just converted back to the
+// group message it was after a step that had to follow the conversion failed,
+// and the converter back to their role when roles is set (it is nil when the
+// role was never changed). The revert is best effort: if it fails too, both
+// errors are logged so the half-converted channel is findable.
+func (a *App) revertConvertedGroupMessage(rctx request.CTX, original, converted *model.Channel, roles *channelRoleRestore, cause *model.AppError) {
+	toRestore := converted.DeepCopy()
+	toRestore.Type = original.Type
+	toRestore.TeamId = original.TeamId
+	toRestore.Name = original.Name
+	toRestore.DisplayName = original.DisplayName
+
+	var revertErr *model.AppError
+	if _, revertErr = a.UpdateChannel(rctx, toRestore); revertErr == nil {
+		a.Srv().Platform().InvalidateCacheForChannel(original)
+		if roles != nil {
+			_, _, err := a.updateChannelMemberSchemeRoles(rctx, original.Id, roles.userID, false, true, roles.wasAdmin)
+			revertErr = model.AsAppError(err)
+		}
+	}
+
+	if revertErr != nil {
+		rctx.Logger().Error("Failed to revert a group message conversion that did not complete",
+			mlog.String("channel_id", original.Id),
+			mlog.NamedErr("conversion_error", cause),
+			mlog.NamedErr("revert_error", revertErr),
+		)
+		return
+	}
+	rctx.Logger().Error("A group message conversion did not complete and was reverted",
+		mlog.String("channel_id", original.Id),
+		mlog.Err(cause),
+	)
 }
 
 func (a *App) setSidebarCategoriesForConvertedGroupMessage(rctx request.CTX, gmConversionRequest *model.GroupMessageConversionRequestBody, channelUsers []*model.User) *model.AppError {
@@ -4652,8 +5000,7 @@ func (a *App) postMessageForConvertGroupMessageToChannel(rctx request.CTX, chann
 func (s *Server) getDirectChannel(rctx request.CTX, userID, otherUserID string) (*model.Channel, *model.AppError) {
 	channel, nErr := s.Store().Channel().GetByName("", model.GetDMNameFromIds(userID, otherUserID), true)
 	if nErr != nil {
-		var nfErr *store.ErrNotFound
-		if errors.As(nErr, &nfErr) {
+		if _, ok := errors.AsType[*store.ErrNotFound](nErr); ok {
 			return nil, nil
 		}
 
@@ -4711,11 +5058,11 @@ func (a *App) ChannelAccessControlled(rctx request.CTX, channelID string) (bool,
 }
 
 // cleanupChannelAccessControlPolicy removes the channel-scope ABAC policy row,
-// if any, for a channel being archived or permanently deleted. Orphan policy
-// rows left behind would still be picked up by the sync job and surface in
-// searches that filter by AccessControlPolicyEnforced. Failures are logged
-// but not returned — deleting/archiving a channel must not be blocked by an
-// ABAC cleanup error.
+// if any, for a channel being permanently deleted. Orphan policy rows left
+// behind would still be picked up by the sync job and surface in searches that
+// filter by AccessControlPolicyEnforced. An archived channel keeps its row; see
+// DeleteChannel. Failures are logged but not returned — deleting a channel must
+// not be blocked by an ABAC cleanup error.
 //
 // We intentionally do NOT gate this on channel.PolicyEnforced: that flag is
 // computed from the AccessControlPolicies table via the channel store and can
@@ -4743,7 +5090,7 @@ func (a *App) cleanupChannelAccessControlPolicy(rctx request.CTX, channel *model
 		case http.StatusNotImplemented, http.StatusNotAcceptable:
 			useStoreFallback = true
 		default:
-			rctx.Logger().Warn("Failed to delete channel ABAC policy during channel delete/archive",
+			rctx.Logger().Warn("Failed to delete channel ABAC policy during channel permanent delete",
 				mlog.String("channel_id", channel.Id),
 				mlog.Err(appErr),
 			)
@@ -4752,7 +5099,7 @@ func (a *App) cleanupChannelAccessControlPolicy(rctx request.CTX, channel *model
 
 	if useStoreFallback {
 		if err := a.Srv().Store().AccessControlPolicy().Delete(rctx, channel.Id); err != nil {
-			rctx.Logger().Warn("Failed to delete channel ABAC policy during channel delete/archive",
+			rctx.Logger().Warn("Failed to delete channel ABAC policy during channel permanent delete",
 				mlog.String("channel_id", channel.Id),
 				mlog.Err(err),
 			)
@@ -4875,7 +5222,9 @@ func (a *App) GetRecommendedPublicChannelsForUser(rctx request.CTX, userID, team
 		recommended = append(recommended, &channel.Channel)
 	}
 
-	return recommended, nil
+	// A channel's policy can hold a membership rule the user meets and a read rule that
+	// denies them; recommending it would show them a channel every other list hides.
+	return a.FilterChannelListByReadAccess(rctx, userID, recommended), nil
 }
 
 func (a *App) addChannelToDefaultCategory(rctx request.CTX, userID string, channel *model.Channel) {

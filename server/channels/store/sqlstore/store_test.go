@@ -1023,7 +1023,7 @@ func TestGetDBSchemaVersion(t *testing.T) {
 
 			require.NotEmpty(t, assetNamesForDriver)
 			lastMigration := assetNamesForDriver[len(assetNamesForDriver)-1]
-			expectedVersion := strings.Split(lastMigration, "_")[0]
+			expectedVersion, _, _ := strings.Cut(lastMigration, "_")
 
 			version, err := store.GetDBSchemaVersion()
 			require.NoError(t, err)
@@ -1092,7 +1092,7 @@ func TestGetAppliedMigrations(t *testing.T) {
 			var migrationsFromFiles []model.AppliedMigration
 			for _, entry := range assetsList {
 				if strings.HasSuffix(entry.Name(), ".up.sql") {
-					versionString := strings.Split(entry.Name(), "_")[0]
+					versionString, _, _ := strings.Cut(entry.Name(), "_")
 					version, vErr := strconv.Atoi(versionString)
 					require.NoError(t, vErr)
 
@@ -1269,6 +1269,47 @@ func TestDoRenumberRolesSchemeIdMigrations(t *testing.T) {
 		{157, "backfill_roles_schemeid"},
 		{158, "add_roles_schemeid_index"},
 	}, rows)
+}
+
+func TestDoRenumberForkChannelMigrations(t *testing.T) {
+	if enableFullyParallelTests {
+		t.Parallel()
+	}
+	logger := mlog.CreateConsoleTestLogger(t)
+	settings, err := makeSqlSettings(model.DatabaseDriverPostgres)
+	if err != nil {
+		t.Skip(err)
+	}
+	ss, err := New(*settings, logger, nil)
+	require.NoError(t, err)
+	defer ss.Close()
+
+	_, err = ss.GetMaster().Exec(`
+DELETE FROM db_migrations WHERE Version IN (237, 238, 242, 245, 246);
+DELETE FROM systems WHERE Name = 'renumber_fork_channel_migrations';
+INSERT INTO db_migrations (Version, Name) VALUES
+	(237, 'channel_posting_and_mandatory'),
+	(238, 'create_channelmemberseen'),
+	(242, 'create_legacy_attribute_view')`)
+	require.NoError(t, err)
+
+	require.NoError(t, ss.preMigration())
+	type migration struct {
+		Version int
+		Name    string
+	}
+	rows := []migration{}
+	require.NoError(t, ss.GetMaster().Select(&rows, "SELECT Version, Name FROM db_migrations WHERE Version IN (237, 238, 245, 246) ORDER BY Version"))
+	assert.Equal(t, []migration{{245, "channel_posting_and_mandatory"}, {246, "create_channelmemberseen"}}, rows)
+	require.NoError(t, ss.doRenumberForkChannelMigrations())
+
+	// Do not overwrite an existing target row if the pre-migration is retried.
+	_, err = ss.GetMaster().Exec(`INSERT INTO db_migrations (Version, Name) VALUES (237, 'channel_posting_and_mandatory') ON CONFLICT DO NOTHING`)
+	require.NoError(t, err)
+	require.NoError(t, ss.doRenumberForkChannelMigrations())
+	rows = nil
+	require.NoError(t, ss.GetMaster().Select(&rows, "SELECT Version, Name FROM db_migrations WHERE Version IN (237, 238, 245, 246) ORDER BY Version"))
+	assert.Equal(t, []migration{{237, "channel_posting_and_mandatory"}, {245, "channel_posting_and_mandatory"}, {246, "create_channelmemberseen"}}, rows)
 }
 
 func TestTableExists(t *testing.T) {

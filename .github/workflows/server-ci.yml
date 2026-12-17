@@ -450,6 +450,7 @@ jobs:
       contents: read
       actions: read
       statuses: write
+      id-token: write
       packages: write
     needs:
       - buildenv

@@ -176,6 +176,8 @@ const (
 	AuditEventDeletePropertyField = "deletePropertyField" // delete property field
 	AuditEventGetPropertyFields   = "getPropertyFields"   // list property fields
 	AuditEventPatchPropertyField  = "patchPropertyField"  // update property field
+
+	AuditEventSearchGlobalAttributeListing = "searchGlobalAttributeListing" // search the Global Attributes listing
 )
 
 // Property Field Options
@@ -190,6 +192,14 @@ const (
 const (
 	AuditEventGetPropertyValues   = "getPropertyValues"   // get property values for target
 	AuditEventPatchPropertyValues = "patchPropertyValues" // update property values for target
+)
+
+// Channel Attribute Compliance
+const (
+	AuditEventGetPropertyFieldMissingValues      = "getPropertyFieldMissingValues"      // list channels missing a value for a channel attribute
+	AuditEventGetPropertyFieldComplianceSummary  = "getPropertyFieldComplianceSummary"  // get channel attribute compliance summary
+	AuditEventGetPropertyFieldsComplianceSummary = "getPropertyFieldsComplianceSummary" // get compliance summary for a not-yet-created channel attribute
+	AuditEventNotifyPropertyFieldMissingValues   = "notifyPropertyFieldMissingValues"   // notify channel admins of a missing channel attribute value
 )
 
 // Data Retention Policies
@@ -322,6 +332,8 @@ const (
 	AuditEventGetFirstAdminVisitMarketplaceStatus = "getFirstAdminVisitMarketplaceStatus" // get first admin visit status
 	AuditEventInstallMarketplacePlugin            = "installMarketplacePlugin"            // install plugin from official marketplace
 	AuditEventInstallPluginFromURL                = "installPluginFromURL"                // install plugin from external URL
+	AuditEventLocalAddPluginPublicKey             = "localAddPluginPublicKey"             // add plugin signature public key locally
+	AuditEventLocalDeletePluginPublicKey          = "localDeletePluginPublicKey"          // delete plugin signature public key locally
 	AuditEventRemovePlugin                        = "removePlugin"                        // delete plugin
 	AuditEventSetFirstAdminVisitMarketplaceStatus = "setFirstAdminVisitMarketplaceStatus" // set first admin visit status
 	AuditEventUploadPlugin                        = "uploadPlugin"                        // upload plugin file to server for installation

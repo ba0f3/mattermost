@@ -5,7 +5,6 @@ import classNames from 'classnames';
 import React, {forwardRef, memo} from 'react';
 import {defineMessages, useIntl} from 'react-intl';
 import type {MessageDescriptor} from 'react-intl';
-import styled from 'styled-components';
 
 import {
     FormatBoldIcon,
@@ -19,6 +18,8 @@ import {
     FormatListNumberedIcon,
 } from '@mattermost/compass-icons/components';
 import type IconProps from '@mattermost/compass-icons/components/props';
+import {Icon} from '@mattermost/compass-ui/components/icon';
+import {IconButton} from '@mattermost/compass-ui/components/icon-button';
 import {WithTooltip} from '@mattermost/shared/components/tooltip';
 
 import KeyboardShortcutSequence, {
@@ -28,62 +29,6 @@ import type {
     KeyboardShortcutDescriptor} from 'components/keyboard_shortcuts/keyboard_shortcuts_sequence';
 
 import type {MarkdownMode} from 'utils/markdown/apply_markdown';
-
-export const IconContainer = styled.button`
-    display: flex;
-    min-width: 32px;
-    height: 32px;
-    place-items: center;
-    place-content: center;
-    border: none;
-    background: transparent;
-    padding: 0 7px;
-    border-radius: var(--radius-s);
-    color: rgba(var(--center-channel-color-rgb), var(--icon-opacity));
-
-    &:hover {
-        background: rgba(var(--center-channel-color-rgb), 0.08);
-        color: rgba(var(--center-channel-color-rgb), var(--icon-opacity-hover));
-        fill: currentColor;
-    }
-
-    &:active,
-    &.active,
-    &.active:hover {
-        background: rgba(var(--button-bg-rgb), 0.08);
-        color: var(--button-bg);
-        fill: currentColor;
-    }
-
-    @media screen and (max-width: 768px) {
-        min-width: 44px;
-        height: 44px;
-    }
-
-    &[disabled] {
-        pointer-events: none;
-        cursor: not-allowed;
-        color: rgba(var(--center-channel-color-rgb), 0.32);
-
-        &:hover,
-        &:active,
-        &.active,
-        &.active:hover {
-            background: inherit;
-            color: inherit;
-            fill: inherit;
-        }
-    }
-`;
-
-interface FormattingIconProps {
-    id?: string;
-    mode: MarkdownMode;
-    onClick?: () => void;
-    className?: string;
-    disabled?: boolean;
-    isActive?: boolean;
-}
 
 // Compass does not yet include an underline glyph.
 const UnderlineIcon: React.FC<IconProps> = ({size = 18, color = 'currentColor'}) => (
@@ -100,6 +45,15 @@ const UnderlineIcon: React.FC<IconProps> = ({size = 18, color = 'currentColor'})
         <path d='M7 4v7a5 5 0 0 0 10 0V4M5 21h14'/>
     </svg>
 );
+
+interface FormattingIconProps {
+    id?: string;
+    mode: MarkdownMode;
+    onClick?: () => void;
+    className?: string;
+    disabled?: boolean;
+    isActive?: boolean;
+}
 
 const MAP_MARKDOWN_MODE_TO_ICON: Record<FormattingIconProps['mode'], React.FC<IconProps>> = {
     bold: FormatBoldIcon,
@@ -140,41 +94,16 @@ const MAP_MARKDOWN_MODE_TO_KEYBOARD_SHORTCUTS: Partial<Record<FormattingIconProp
 };
 
 const FormattingIcon = forwardRef<HTMLButtonElement, FormattingIconProps>((props, ref) => {
-    /**
-     * by passing in the otherProps spread we guarantee that accessibility
-     * properties like aria-label, etc. get added to the DOM
-     */
     const {mode, onClick, isActive, className, ...otherProps} = props;
     const handleMouseDown = React.useCallback((e: React.MouseEvent<HTMLButtonElement>) => {
         e.preventDefault();
     }, []);
 
-    /* get the correct Icon from the IconMap */
-    const Icon = MAP_MARKDOWN_MODE_TO_ICON[mode];
+    const CompassIcon = MAP_MARKDOWN_MODE_TO_ICON[mode];
     const {formatMessage} = useIntl();
     const ariaLabelDefinition = MAP_MARKDOWN_MODE_TO_ARIA_LABEL[mode];
     const buttonAriaLabel = formatMessage(ariaLabelDefinition);
 
-    const bodyAction = (
-        <IconContainer
-            ref={ref}
-            type='button'
-            id={props.id || `FormattingControl_${mode}`}
-            onClick={onClick}
-            onMouseDown={handleMouseDown}
-            aria-label={buttonAriaLabel}
-            aria-pressed={typeof isActive === 'boolean' ? isActive : undefined}
-            className={classNames(className, {active: isActive})}
-            {...otherProps}
-        >
-            <Icon
-                color={'currentColor'}
-                size={18}
-            />
-        </IconContainer>
-    );
-
-    /* get the correct tooltip from the ShortcutsMap */
     const shortcut = MAP_MARKDOWN_MODE_TO_KEYBOARD_SHORTCUTS[mode];
 
     return (
@@ -185,9 +114,23 @@ const FormattingIcon = forwardRef<HTMLButtonElement, FormattingIconProps>((props
                     hoistDescription={true}
                     isInsideTooltip={true}
                 />
-            ) : buttonAriaLabel}
+            ) : (
+                buttonAriaLabel
+            )}
         >
-            {bodyAction}
+            <IconButton
+                ref={ref}
+                id={props.id || `FormattingControl_${mode}`}
+                size='small'
+                icon={<Icon glyph={<CompassIcon/>}/>}
+                onClick={onClick}
+                onMouseDown={handleMouseDown}
+                aria-label={buttonAriaLabel}
+                aria-pressed={typeof isActive === 'boolean' ? isActive : undefined}
+                toggled={isActive === true}
+                className={classNames(className)}
+                {...otherProps}
+            />
         </WithTooltip>
     );
 });

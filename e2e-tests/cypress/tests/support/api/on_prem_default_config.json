@@ -166,7 +166,7 @@
         "FileLevel": "DEBUG",
         "FileJson": true,
         "FileLocation": "",
-        "EnableWebhookDebugging": true,
+        "EnableWebhookDebugging": false,
         "EnableDiagnostics": false,
         "EnableSentry": false,
         "AdvancedLoggingJSON": {},
@@ -197,7 +197,6 @@
         "EnablePublicLink": false,
         "ExtractContent": true,
         "ExtractContentTimeout": 10,
-        "ArchiveRecursion": false,
         "PublicLinkSalt": "",
         "InitialFont": "nunito-bold.ttf",
         "AmazonS3AccessKeyId": "",
@@ -399,6 +398,7 @@
         "EnableSyncWithLdapIncludeAuth": false,
         "IgnoreGuestsLdapSync": false,
         "Verify": true,
+        "VerifyAudience": true,
         "Encrypt": true,
         "SignRequest": false,
         "IdpURL": "",
@@ -558,7 +558,8 @@
         "RequirePluginSignature": false,
         "MarketplaceURL": "https://api.integrations.mattermost.com",
         "SignaturePublicKeyFiles": [],
-        "ChimeraOAuthProxyURL": ""
+        "ChimeraOAuthProxyURL": "",
+        "RestrictUnauthenticatedWebappPlugins": true
     },
     "DisplaySettings": {
         "CustomURLSchemes": [],

@@ -2284,7 +2284,7 @@ func TestImportUsernamRemap(t *testing.T) {
 {"type":"user","user":{"username":"` + srcUsername + `","email":"` + destUser.Email + `","auth_service":"ldap","auth_data":"` + authData + `","teams":[{"name":"` + teamName + `","channels":[{"name":"` + channelName + `"}]}]}}
 {"type":"post","post":{"team":"` + teamName + `","channel":"` + channelName + `","user":"` + srcUsername + `","message":"hello from renamed user","create_at":` + strconv.FormatInt(createAt, 10) + `}}`
 
-		_, appErr = th.App.BulkImportWithPathAndOpts(th.Context, strings.NewReader(jsonl), nil, false, false, 1, "", model.BulkImportOpts{ImportedUsers: model.ImportedUsersInactive})
+		_, _, appErr = th.App.BulkImportWithPathAndOpts(th.Context, strings.NewReader(jsonl), nil, false, false, 1, "", model.BulkImportOpts{ImportedUsers: model.ImportedUsersInactive})
 		require.Nil(t, appErr)
 
 		team, tErr := th.App.Srv().Store().Team().GetByName(teamName)
@@ -2416,6 +2416,10 @@ func TestImportUsernamRemap(t *testing.T) {
 
 		_, ok := report.Remap.Lookup(srcUsername)
 		assert.False(t, ok, "a shared email must not redirect content to a differently-named account")
+
+		// The unmatched-user record must not be logged when the shell was never created:
+		// otherwise the CSV would report created_inactive for an account that does not exist.
+		assert.Empty(t, report.UnmatchedUsers.All(), "no unmatched-user record should be logged when shell creation failed")
 	})
 
 	t.Run("remap is populated on username conflict during scoped import shell creation", func(t *testing.T) {
@@ -2658,7 +2662,7 @@ func TestImportUserTeams(t *testing.T) {
 
 			// Two times import must end with the same results
 			for range 2 {
-				appErr := th.App.importUserTeams(th.Context, user, tc.data, false)
+				appErr := th.App.importUserTeams(th.Context, user, user.Username, tc.data, false, false, &imports.ImportReport{})
 				if tc.expectedError {
 					require.NotNil(t, appErr)
 				} else {
@@ -2697,7 +2701,7 @@ func TestImportUserTeams(t *testing.T) {
 		}
 		th.App.UpdateConfig(func(cfg *model.Config) { *cfg.TeamSettings.MaxUsersPerTeam = 1 })
 		defer th.App.UpdateConfig(func(cfg *model.Config) { *cfg.TeamSettings.MaxUsersPerTeam = 100 })
-		appErr := th.App.importUserTeams(th.Context, user, data, false)
+		appErr := th.App.importUserTeams(th.Context, user, user.Username, data, false, false, &imports.ImportReport{})
 		require.NotNil(t, appErr)
 	})
 
@@ -2724,7 +2728,7 @@ func TestImportUserTeams(t *testing.T) {
 				Name: &th.BasicTeam.Name,
 			},
 		}
-		appErr := th.App.importUserTeams(th.Context, user, data, false)
+		appErr := th.App.importUserTeams(th.Context, user, user.Username, data, false, false, &imports.ImportReport{})
 		require.Nil(t, appErr)
 
 		teamMember, nErr := th.App.Srv().Store().Team().GetMember(th.Context, th.BasicTeam.Id, user.Id)
@@ -2844,7 +2848,7 @@ func TestImportUserChannels(t *testing.T) {
 
 			// Two times import must end with the same results
 			for range 2 {
-				appErr := th.App.importUserChannels(th.Context, user, th.BasicTeam, tc.data, false)
+				appErr := th.App.importUserChannels(th.Context, user, user.Username, th.BasicTeam, tc.data, false, false, &imports.ImportReport{})
 				if tc.expectedError {
 					require.NotNil(t, appErr)
 				} else {
@@ -4614,6 +4618,75 @@ func TestImportImportPost(t *testing.T) {
 		require.Equal(t, rootPost.Id, replyPost.RootId)
 		require.Equal(t, now, replyPost.CreateAt)
 	})
+
+	t.Run("Post with priority and acknowledgements", func(t *testing.T) {
+		priorityPostTime := hashtagTime + 9
+		ackTime := priorityPostTime + 1
+		data := imports.LineImportWorkerData{
+			LineImportData: imports.LineImportData{
+				Post: &imports.PostImportData{
+					Team:     &teamName,
+					Channel:  &channelName,
+					User:     &username,
+					Message:  new("Message with priority"),
+					CreateAt: &priorityPostTime,
+					Priority: &model.PostPriority{
+						Priority:                new(model.PostPriorityUrgent),
+						RequestedAck:            new(true),
+						PersistentNotifications: new(true),
+					},
+					Acknowledgements: &[]imports.PostAcknowledgementImportData{{User: &username2, AcknowledgedAt: &ackTime}},
+				},
+			},
+			LineNumber: 1,
+		}
+		errLine, err := th.App.importMultiplePostLines(th.Context, []imports.LineImportWorkerData{data}, false, true, false, &imports.ImportReport{})
+		require.Nil(t, err, "Expected success.")
+		require.Equal(t, 0, errLine)
+
+		posts, nErr := th.App.Srv().Store().Post().GetPostsCreatedAt(channel.Id, priorityPostTime)
+		require.NoError(t, nErr)
+		require.Len(t, posts, 1)
+		post := posts[0]
+
+		priority, nErr := th.App.Srv().Store().PostPriority().GetForPost(post.Id)
+		require.NoError(t, nErr)
+		assert.Equal(t, model.PostPriorityUrgent, *priority.Priority)
+		assert.True(t, *priority.RequestedAck)
+		assert.True(t, *priority.PersistentNotifications)
+
+		_, nErr = th.App.Srv().Store().PostPersistentNotification().GetSingle(post.Id)
+		var nfErr *store.ErrNotFound
+		require.ErrorAs(t, nErr, &nfErr, "imported posts must not schedule persistent notifications")
+
+		acks, nErr := th.App.Srv().Store().PostAcknowledgement().GetForPost(post.Id)
+		require.NoError(t, nErr)
+		require.Len(t, acks, 1)
+		assert.Equal(t, user2.Id, acks[0].UserId)
+		assert.Equal(t, ackTime, acks[0].AcknowledgedAt)
+
+		reAckTime := ackTime + 1
+		data.Post.Priority = &model.PostPriority{Priority: new("important"), RequestedAck: new(true)}
+		data.Post.Acknowledgements = &[]imports.PostAcknowledgementImportData{{User: &username2, AcknowledgedAt: &reAckTime}}
+		errLine, err = th.App.importMultiplePostLines(th.Context, []imports.LineImportWorkerData{data}, false, true, false, &imports.ImportReport{})
+		require.Nil(t, err, "Expected success.")
+		require.Equal(t, 0, errLine)
+
+		posts, nErr = th.App.Srv().Store().Post().GetPostsCreatedAt(channel.Id, priorityPostTime)
+		require.NoError(t, nErr)
+		require.Len(t, posts, 1)
+		require.Equal(t, post.Id, posts[0].Id)
+
+		priority, nErr = th.App.Srv().Store().PostPriority().GetForPost(post.Id)
+		require.NoError(t, nErr)
+		assert.Equal(t, "important", *priority.Priority)
+		assert.False(t, model.SafeDereference(priority.PersistentNotifications))
+
+		acks, nErr = th.App.Srv().Store().PostAcknowledgement().GetForPost(post.Id)
+		require.NoError(t, nErr)
+		require.Len(t, acks, 1)
+		assert.Equal(t, reAckTime, acks[0].AcknowledgedAt)
+	})
 }
 
 func TestImportImportDirectChannel(t *testing.T) {
@@ -6279,7 +6352,7 @@ func TestImportImportBot(t *testing.T) {
 		data := imports.BotImportData{
 			// Missing required Username
 		}
-		appErr := th.App.importBot(th.Context, &data, true)
+		appErr := th.App.importBot(th.Context, &data, true, false, nil)
 		require.NotNil(t, appErr, "Should have failed to import invalid bot.")
 	})
 
@@ -6290,7 +6363,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("A test bot"),
 			Owner:       &th.BasicUser.Username,
 		}
-		appErr := th.App.importBot(th.Context, &data, true)
+		appErr := th.App.importBot(th.Context, &data, true, false, nil)
 		require.Nil(t, appErr, "Should have succeeded to import valid bot in dry-run.")
 
 		// Verify bot was not created in DB.
@@ -6307,7 +6380,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("A test bot"),
 			Owner:       &th.BasicUser.Username,
 		}
-		appErr := th.App.importBot(th.Context, &data, false)
+		appErr := th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "Should have succeeded to import valid bot.")
 
 		// Verify bot was created.
@@ -6327,7 +6400,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("Original description"),
 			Owner:       &th.BasicUser.Username,
 		}
-		appErr := th.App.importBot(th.Context, &data, false)
+		appErr := th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "First import should succeed.")
 
 		bot, err := th.App.Srv().Store().Bot().GetByUsername(username)
@@ -6336,7 +6409,7 @@ func TestImportImportBot(t *testing.T) {
 
 		// Import again with updated description.
 		data.Description = new("Updated description")
-		appErr = th.App.importBot(th.Context, &data, false)
+		appErr = th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "Re-import should succeed.")
 
 		bot, err = th.App.Srv().Store().Bot().GetByUsername(username)
@@ -6372,7 +6445,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("Recovered bot"),
 			Owner:       &th.BasicUser.Username,
 		}
-		appErr := th.App.importBot(th.Context, &data, false)
+		appErr := th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "Import should recover when user exists without bot record.")
 
 		// Verify the bot record now exists and is linked to the pre-existing user.
@@ -6413,7 +6486,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("New description"),
 			Owner:       &th.BasicUser.Username,
 		}
-		appErr := th.App.importBot(th.Context, &data, false)
+		appErr := th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "Re-import of fully existing bot should succeed.")
 
 		bot, botErr := th.App.Srv().Store().Bot().GetByUsername(username)
@@ -6450,7 +6523,7 @@ func TestImportImportBot(t *testing.T) {
 		// Must not panic — this is the primary regression guard.
 		var appErr *model.AppError
 		require.NotPanics(t, func() {
-			appErr = th.App.importBot(th.Context, &data, false)
+			appErr = th.App.importBot(th.Context, &data, false, false, nil)
 		}, "importBot must not panic when CreateBot fails due to existing user")
 
 		// Beyond not panicking, the fix should also recover successfully.
@@ -6471,7 +6544,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("Same description"),
 			Owner:       &th.BasicUser.Username,
 		}
-		appErr := th.App.importBot(th.Context, &data, false)
+		appErr := th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "First import should succeed.")
 
 		bot, err := th.App.Srv().Store().Bot().GetByUsername(username)
@@ -6483,7 +6556,7 @@ func TestImportImportBot(t *testing.T) {
 		// Sleep briefly so that any real update would produce a different
 		// UpdateAt timestamp (millisecond resolution).
 		time.Sleep(2 * time.Millisecond)
-		appErr = th.App.importBot(th.Context, &data, false)
+		appErr = th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "Idempotent re-import should succeed.")
 
 		bot, err = th.App.Srv().Store().Bot().GetByUsername(username)
@@ -6501,7 +6574,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("Unchanged description"),
 			Owner:       &th.BasicUser.Username,
 		}
-		appErr := th.App.importBot(th.Context, &data, false)
+		appErr := th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "First import should succeed.")
 
 		bot, err := th.App.Srv().Store().Bot().GetByUsername(username)
@@ -6510,7 +6583,7 @@ func TestImportImportBot(t *testing.T) {
 
 		// Re-import changing only the DisplayName.
 		data.DisplayName = new("Updated DisplayName")
-		appErr = th.App.importBot(th.Context, &data, false)
+		appErr = th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "Re-import with changed DisplayName should succeed.")
 
 		bot, err = th.App.Srv().Store().Bot().GetByUsername(username)
@@ -6540,7 +6613,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("Should fail"),
 			Owner:       &th.BasicUser.Username,
 		}
-		appErr := th.App.importBot(th.Context, &data, false)
+		appErr := th.App.importBot(th.Context, &data, false, false, nil)
 		require.NotNil(t, appErr, "Import should fail when CreateBot hits a non-username error.")
 		assert.Contains(t, appErr.Id, "email_exists", "Error should indicate email conflict, not username conflict.")
 	})
@@ -6554,7 +6627,7 @@ func TestImportImportBot(t *testing.T) {
 			Description: new("Bot owned by plugin"),
 			Owner:       &pluginOwner,
 		}
-		appErr := th.App.importBot(th.Context, &data, false)
+		appErr := th.App.importBot(th.Context, &data, false, false, nil)
 		require.Nil(t, appErr, "Import should succeed with non-existent owner (treated as plugin).")
 
 		bot, err := th.App.Srv().Store().Bot().GetByUsername(username)

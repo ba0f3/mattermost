@@ -76,7 +76,7 @@ describe('SystemUserDetail', () => {
     };
 
     const waitForLoadingToFinish = async () => {
-        await waitForElementToBeRemoved(screen.queryAllByTitle('Loading Icon'));
+        await waitForElementToBeRemoved(screen.queryAllByRole('status', {name: 'Loading Icon'}));
         await waitFor(() => expect(screen.queryByText('No teams found')).toBeInTheDocument());
     };
 
@@ -171,6 +171,45 @@ describe('SystemUserDetail', () => {
         expect(getCustomProfileAttributeValues).not.toHaveBeenCalled();
 
         expect(container).toMatchSnapshot();
+    });
+
+    const cachedCpaField = {
+        id: 'cpa-cached',
+        name: 'department',
+        type: 'text',
+        group_id: 'custom_profile_attributes',
+        create_at: 0,
+        update_at: 0,
+        delete_at: 0,
+        created_by: '',
+        updated_by: '',
+        target_id: '',
+        target_type: '',
+        object_type: 'user',
+        attrs: {sort_order: 0, visibility: 'when_set', value_type: ''},
+    } as UserPropertyField;
+
+    // Attribute Management mirrors its own writes into the CPA slice in the
+    // originating tab and property_field_* events keep other sessions current,
+    // so a populated cache is trustworthy: fetch only when nothing is cached,
+    // and leave an existing list untouched.
+    test.each([
+        ['nothing is cached', [] as UserPropertyField[], 1],
+        ['definitions are already cached', [cachedCpaField], 0],
+    ])('should fetch CPA definitions on mount only when %s', async (_label, customProfileAttributeFields, expectedCalls) => {
+        const getCustomProfileAttributeFields = jest.fn().mockResolvedValue({data: []});
+
+        renderWithContext(
+            <SystemUserDetail
+                {...defaultProps}
+                customProfileAttributeFields={customProfileAttributeFields}
+                getCustomProfileAttributeFields={getCustomProfileAttributeFields}
+            />,
+        );
+
+        await waitForLoadingToFinish();
+
+        expect(getCustomProfileAttributeFields).toHaveBeenCalledTimes(expectedCalls);
     });
 
     describe('change detection', () => {
@@ -867,8 +906,7 @@ describe('SystemUserDetail', () => {
                 renderWithField(field, 'opt-1');
                 await waitForLoadingToFinish();
 
-                const select = within(cpaField()).getByRole('combobox');
-                await userEvent.selectOptions(select, '');
+                await userEvent.click(screen.getByTestId('user-detail-custom-attribute-combobox-cpa-1-clear'));
 
                 expect(fieldAlert()).toHaveTextContent(REQUIRED);
                 expect(saveButton()).toBeDisabled();
@@ -883,7 +921,7 @@ describe('SystemUserDetail', () => {
                 await waitForLoadingToFinish();
 
                 expect(within(cpaField()).queryByRole('alert')).not.toBeInTheDocument();
-                await userEvent.click(within(cpaField()).getByRole('button', {name: 'Remove One'}));
+                await userEvent.click(cpaField().querySelector<HTMLElement>('[data-chip-remove]')!);
 
                 expect(fieldAlert()).toHaveTextContent(REQUIRED);
                 expect(saveButton()).toBeDisabled();
@@ -1293,8 +1331,10 @@ describe('SystemUserDetail', () => {
 
                 await waitForLoadingToFinish();
 
-                expect(fieldContainer()).toHaveTextContent('Alpha');
-                expect(screen.queryByRole('button', {name: 'Remove Alpha'})).toBeNull();
+                const chips = Array.from(fieldContainer().querySelectorAll('[data-chip]'));
+                expect(chips.map((chip) => chip.textContent)).toEqual(['Alpha']);
+                expect(fieldContainer().querySelector('[data-chip-remove]')).toBeNull();
+                expect(within(fieldContainer()).getByRole('combobox')).toBeDisabled();
             });
 
             test('an editable multiselect keeps its remove buttons', async () => {
@@ -1303,7 +1343,9 @@ describe('SystemUserDetail', () => {
 
                 await waitForLoadingToFinish();
 
-                expect(screen.getByRole('button', {name: 'Remove Alpha'})).toBeInTheDocument();
+                const chip = Array.from(fieldContainer().querySelectorAll('[data-chip]')).find((el) => el.textContent === 'Alpha');
+                expect(chip?.querySelector('[data-chip-remove]')).toBeInTheDocument();
+                expect(within(fieldContainer()).getByRole('combobox')).toBeEnabled();
             });
 
             test('G17: opens the menu when the field label is clicked', async () => {
@@ -1480,7 +1522,7 @@ describe('SystemUserDetail', () => {
             const addGammaAndSave = async () => {
                 const picker = within(fieldContainer()).getByRole('combobox');
                 await userEvent.click(picker);
-                await userEvent.click(await screen.findByText('Gamma'));
+                await userEvent.click(await screen.findByRole('option', {name: 'Gamma'}));
                 await userEvent.click(screen.getByRole('button', {name: 'Save'}));
                 return screen.findByTestId('changesList');
             };

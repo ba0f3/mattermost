@@ -3,7 +3,7 @@
 
 import commonjs from '@rollup/plugin-commonjs';
 import resolve from '@rollup/plugin-node-resolve';
-import typescript from '@rollup/plugin-typescript';
+import {transform} from '@swc/core';
 import scss from 'rollup-plugin-scss';
 
 import packagejson from './package.json';
@@ -20,6 +20,40 @@ const externals = [
     'mattermost-redux',
     'reselect',
 ];
+
+// Type checking and declarations come from tsc (see the build script), so this only strips types.
+function swc() {
+    return {
+        name: 'swc',
+        transform(code, id) {
+            if (!(/\.tsx?$/).test(id)) {
+                return null;
+            }
+
+            return transform(code, {
+                filename: id,
+                sourceMaps: true,
+                jsc: {
+                    parser: {syntax: 'typescript', tsx: id.endsWith('.tsx')},
+                    target: 'esnext',
+                    transform: {
+                        react: {runtime: 'classic'},
+                        useDefineForClassFields: true,
+                    },
+                },
+            });
+        },
+    };
+}
+
+function isExternal(id) {
+    if (externals.includes(id)) {
+        return true;
+    }
+
+    // Peer packages are often imported via subpaths (e.g. @mattermost/compass-ui/components/button).
+    return externals.some((external) => id === external || id.startsWith(`${external}/`));
+}
 
 export default [
     {
@@ -42,14 +76,9 @@ export default [
                 extensions: ['.ts', '.tsx'],
             }),
             commonjs(),
-            typescript({
-                outputToFilesystem: true,
-            }),
+            swc(),
         ],
-
-        // Subpath imports must stay external too. Bundling shared/button here
-        // captures Parcel watch output and its private development JSX runtime.
-        external: (id) => externals.some((dependency) => id === dependency || id.startsWith(`${dependency}/`)),
+        external: isExternal,
         watch: {
             clearScreen: false,
         },

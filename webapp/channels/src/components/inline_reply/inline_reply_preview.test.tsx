@@ -1,7 +1,6 @@
 // Copyright (c) 2015-present Mattermost, Inc. All Rights Reserved.
 // See LICENSE.txt for license information.
 
-import {createMemoryHistory} from 'history';
 import React from 'react';
 
 import type {Post} from '@mattermost/types/posts';
@@ -9,6 +8,8 @@ import type {Post} from '@mattermost/types/posts';
 import {act, fireEvent, renderWithContext, screen, userEvent} from 'tests/react_testing_utils';
 
 import InlineReplyPreview from './inline_reply_preview';
+
+const historyMock = (global as typeof globalThis & {historyMock: {push: jest.Mock; location: {pathname: string}}}).historyMock;
 
 const id = 'abcdefghijklmnopqrstuvwxyz';
 const source = {
@@ -32,6 +33,11 @@ const initialState = {
 };
 
 describe('InlineReplyPreview', () => {
+    beforeEach(() => {
+        historyMock.push.mockClear();
+        historyMock.location.pathname = '/team1/channels/general';
+    });
+
     test('renders a compact, accessible quote card rather than a hyperlink', () => {
         renderWithContext(
             <InlineReplyPreview
@@ -47,25 +53,22 @@ describe('InlineReplyPreview', () => {
     });
 
     test('jumps to the original post via in-app routing instead of reloading the page', async () => {
-        const history = createMemoryHistory({initialEntries: ['/team1/channels/general']});
         renderWithContext(
             <InlineReplyPreview
                 channelId='channel1'
                 reference={{v: 1, post_id: id}}
             />,
             initialState,
-            {history},
         );
 
         await userEvent.click(screen.getByRole('button', {name: 'Jump to quoted message from Minh'}));
 
         // The message-card button uses SPA history; Mattermost focuses the permalink
         // without reloading the whole browser page.
-        expect(history.location.pathname).toBe(`/team1/pl/${id}`);
+        expect(historyMock.push).toHaveBeenCalledWith(`/team1/pl/${id}`);
     });
 
     test('smoothly scrolls to a nearby, rendered post without changing the URL', async () => {
-        const history = createMemoryHistory({initialEntries: ['/team1/channels/general']});
         const postList = document.createElement('div');
         postList.id = 'postListContent';
         postList.dataset.channelId = 'channel1';
@@ -92,20 +95,18 @@ describe('InlineReplyPreview', () => {
                     reference={{v: 1, post_id: id}}
                 />,
                 initialState,
-                {history},
             );
             await userEvent.click(screen.getByRole('button', {name: 'Jump to quoted message from Minh'}));
 
             expect(scrollTo).toHaveBeenCalledWith({top: 25, behavior: 'smooth'});
             expect(target).toHaveAttribute('data-r2d-inline-reply-highlight', 'true');
-            expect(history.location.pathname).toBe('/team1/channels/general');
+            expect(historyMock.push).not.toHaveBeenCalled();
         } finally {
             postList.remove();
         }
     });
 
     test('uses permalink navigation for distant posts instead of animating unloaded history', async () => {
-        const history = createMemoryHistory({initialEntries: ['/team1/channels/general']});
         const postList = document.createElement('div');
         postList.id = 'postListContent';
         postList.dataset.channelId = 'channel1';
@@ -130,13 +131,12 @@ describe('InlineReplyPreview', () => {
                     reference={{v: 1, post_id: id}}
                 />,
                 initialState,
-                {history},
             );
             await userEvent.click(screen.getByRole('button', {name: 'Jump to quoted message from Minh'}));
 
             expect(scrollTo).not.toHaveBeenCalled();
             expect(target).not.toHaveAttribute('data-r2d-inline-reply-highlight');
-            expect(history.location.pathname).toBe(`/team1/pl/${id}`);
+            expect(historyMock.push).toHaveBeenCalledWith(`/team1/pl/${id}`);
         } finally {
             postList.remove();
         }

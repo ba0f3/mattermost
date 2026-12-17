@@ -3,16 +3,16 @@
 
 import type {JSX} from 'react';
 
+import type {ButtonAppearance, ButtonEmphasis} from '@mattermost/compass-ui/components/button';
+
 export type StartTrialBtnProps = {
     onClick?: () => void;
     disabled?: boolean;
-} & ({
-    btnClass?: string;
-    renderAsButton: true;
-} | {
-    btnClass?: never;
-    renderAsButton?: false;
-});
+    className?: string;
+    renderAsButton?: boolean;
+    emphasis?: ButtonEmphasis;
+    appearance?: ButtonAppearance;
+};
 
 // Start-trial CTAs are intentionally disabled in this build.
 // eslint-disable-next-line @typescript-eslint/no-unused-vars

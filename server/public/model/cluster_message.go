@@ -60,6 +60,7 @@ const (
 	ClusterEventInvalidateCacheForAccessControlPolicyEtag   ClusterEvent = "inv_access_control_policy_etag"
 	ClusterEventInvalidateCacheForUserPropertyValuesEpoch   ClusterEvent = "inv_user_property_values_epoch"
 	ClusterEventInvalidateCacheForUserAttributes            ClusterEvent = "inv_user_attributes"
+	ClusterEventInvalidateCacheForChannelMemberRoles        ClusterEvent = "inv_channel_member_roles"
 	ClusterEventAutoTranslationTask                         ClusterEvent = "autotranslation_task"
 	ClusterEventBusyStateChanged                            ClusterEvent = "busy_state_change"
 	// Note: if you are adding a new event, please also add it in the slice of
@@ -80,6 +81,8 @@ const (
 	ClusterGossipEventResponseWebConnCount          = "gossip_response_webconn_count"
 	ClusterGossipEventRequestWSQueues               = "gossip_request_ws_queues"
 	ClusterGossipEventResponseWSQueues              = "gossip_response_ws_queues"
+	ClusterGossipEventRequestHealthDiagnostics      = "gossip_request_health_diagnostics"
+	ClusterGossipEventResponseHealthDiagnostics     = "gossip_response_health_diagnostics"
 
 	// SendTypes for ClusterMessage.
 	ClusterSendBestEffort = "best_effort"

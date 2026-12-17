@@ -130,6 +130,7 @@ export type ClientConfig = {
     FeatureFlagPermissionPolicies: string;
     FeatureFlagChannelPermissionPolicies: string;
     FeatureFlagPolicySimulation: string;
+    FeatureFlagChannelPermissionActions: string;
     FeatureFlagContentFlagging: string;
     FeatureFlagPostDeliveryTracking: string;
     FeatureFlagClassificationMarkings: string;
@@ -143,6 +144,7 @@ export type ClientConfig = {
     FeatureFlagPostAttributes: string;
     FeatureFlagDiscoverableChannels: string;
     FeatureFlagRecurringScheduledPosts: string;
+    FeatureFlagProductRail: string;
 
     ForgotPasswordLink: string;
     GiphySdkKey: string;
@@ -575,7 +577,6 @@ export type FileSettings = {
     EnablePublicLink: boolean;
     ExtractContent: boolean;
     ExtractContentTimeout: number;
-    ArchiveRecursion: boolean;
     PublicLinkSalt: string;
     InitialFont: string;
     AmazonS3AccessKeyId: string;
@@ -815,6 +816,7 @@ export type SamlSettings = {
     EnableSyncWithLdapIncludeAuth: boolean;
     IgnoreGuestsLdapSync: boolean;
     Verify: boolean;
+    VerifyAudience: boolean;
     Encrypt: boolean;
     SignRequest: boolean;
     IdpURL: string;
@@ -1016,6 +1018,7 @@ export type PluginSettings = {
     MarketplaceURL: string;
     SignaturePublicKeyFiles: string[];
     ChimeraOAuthProxyURL: string;
+    RestrictUnauthenticatedWebappPlugins: boolean;
 };
 
 export type DisplaySettings = {
@@ -1042,6 +1045,7 @@ export type CloudSettings = {
     CWSMock: boolean;
     Disable: boolean;
     PreviewModalBucketURL: string;
+    PreviewLandingPath: string;
 };
 
 export type FeatureFlags = Record<string, string | boolean>;

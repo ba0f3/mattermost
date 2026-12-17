@@ -5,7 +5,7 @@ import React from 'react';
 
 import StartTrialBtn from 'components/learn_more_trial_modal/start_trial_btn';
 
-import {renderWithContext, screen, userEvent} from 'tests/react_testing_utils';
+import {renderWithContext, screen} from 'tests/react_testing_utils';
 
 jest.mock('mattermost-redux/actions/general', () => ({
     ...jest.requireActual('mattermost-redux/actions/general'),
@@ -68,6 +68,7 @@ describe('components/learn_more_trial_modal/start_trial_btn', () => {
         message: 'Start trial',
     };
 
+    /** Start-trial CTAs are disabled in this build; the component renders nothing. */
     test('should match snapshot', () => {
         const {container} = renderWithContext(
             <StartTrialBtn {...props}/>,
@@ -76,36 +77,12 @@ describe('components/learn_more_trial_modal/start_trial_btn', () => {
         expect(container).toMatchSnapshot();
     });
 
-    test('should handle on click', async () => {
-        const mockOnClick = jest.fn();
-
-        const {container} = renderWithContext(
-            <StartTrialBtn
-                {...props}
-                onClick={mockOnClick}
-            />,
-            state,
-        );
-
-        await userEvent.click(container.querySelector('.btn-secondary')!);
-
-        expect(mockOnClick).toHaveBeenCalled();
-    });
-
-    test('should handle on click when rendered as button', async () => {
-        const mockOnClick = jest.fn();
-
+    test('should not render a start trial button', () => {
         renderWithContext(
-            <StartTrialBtn
-                {...props}
-                renderAsButton={true}
-                onClick={mockOnClick}
-            />,
+            <StartTrialBtn {...props}/>,
             state,
         );
 
-        await userEvent.click(screen.getByRole('button'));
-
-        expect(mockOnClick).toHaveBeenCalled();
+        expect(screen.queryByRole('button', {name: 'Start trial'})).not.toBeInTheDocument();
     });
 });

@@ -310,6 +310,7 @@
         "EnableSyncWithLdapIncludeAuth": false,
         "IgnoreGuestsLdapSync": false,
         "Verify": true,
+        "VerifyAudience": true,
         "Encrypt": true,
         "SignRequest": false,
         "IdpURL": "",
@@ -414,7 +415,8 @@
         "RequirePluginSignature": false,
         "MarketplaceURL": "https://api.integrations.mattermost.com",
         "SignaturePublicKeyFiles": [],
-        "ChimeraOAuthProxyURL": ""
+        "ChimeraOAuthProxyURL": "",
+        "RestrictUnauthenticatedWebappPlugins": true
     },
     "DisplaySettings": {
         "CustomURLSchemes": [],

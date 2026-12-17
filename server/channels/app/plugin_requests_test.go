@@ -362,7 +362,6 @@ func TestServePluginRequest(t *testing.T) {
 			}
 		}
 		require.True(t, foundInvalidTokenLog, "expected invalid-token debug log")
-		assert.Contains(t, logOutput, "<redacted>")
 	})
 
 	t.Run("MFA required - treats as unauthenticated", func(t *testing.T) {
@@ -399,7 +398,7 @@ func TestServePluginRequest(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/plugins/testplugin/endpoint", nil)
 		req = mux.SetURLVars(req, map[string]string{"plugin_id": "testplugin"})
 		req.Header.Set(model.HeaderAuth, model.HeaderBearer+" "+session.Token)
-		req.Header.Set("Mattermost-Plugin-ID", "evil-plugin")
+		req.Header.Set("Mattermost-Plugin-ID", model.CoreServerPluginID)
 		req.Header.Set("Mattermost-User-Id", "evil-user")
 		req.AddCookie(&http.Cookie{Name: "other_cookie", Value: "keep_me"})
 		req.AddCookie(&http.Cookie{Name: "another_cookie", Value: "keep_me_too"})
@@ -743,4 +742,54 @@ func TestValidateCSRFForPluginRequest(t *testing.T) {
 		result, _ := validateCSRFForPluginRequest(th.Context, httptest.NewRecorder(), req, session, true, true, testMaxBodyBytes)
 		assert.False(t, result)
 	})
+}
+
+// MM-70121: a plugin id that does not resolve must not drag the request's query
+// string, which can carry an access_token, into the log.
+func TestServePluginRequestUnknownPluginDoesNotLogQueryString(t *testing.T) {
+	mainHelper.Parallel(t)
+	th := Setup(t)
+
+	testCases := []struct {
+		name    string
+		path    string
+		wantLog string
+		serve   func(w http.ResponseWriter, r *http.Request)
+	}{
+		{
+			name:    "external request",
+			path:    "/plugins/unknownplugin/endpoint",
+			wantLog: "Access to route for non-existent plugin",
+			serve:   th.App.ch.ServePluginRequest,
+		},
+		{
+			name:    "internal request",
+			path:    "/endpoint",
+			wantLog: "Access to route for non-existent plugin in internal plugin request",
+			serve: func(w http.ResponseWriter, r *http.Request) {
+				th.App.ServeInternalPluginRequest("", w, r, "sourceplugin", "unknownplugin")
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			buffer := &mlog.Buffer{}
+			require.NoError(t, mlog.AddWriterTarget(th.TestLogger, buffer, true, mlog.StdAll...))
+
+			token := model.NewId()
+			req := httptest.NewRequest(http.MethodGet, tc.path+"?access_token="+token, nil)
+			req = mux.SetURLVars(req, map[string]string{"plugin_id": "unknownplugin"})
+			rr := httptest.NewRecorder()
+
+			tc.serve(rr, req)
+			require.Equal(t, http.StatusNotFound, rr.Code)
+			require.NoError(t, th.TestLogger.Flush())
+
+			logs := buffer.String()
+			require.Contains(t, logs, tc.wantLog, "the unresolved plugin id was never logged")
+			assert.Contains(t, logs, `"url":"`+tc.path+`"`)
+			assert.NotContains(t, logs, token)
+		})
+	}
 }

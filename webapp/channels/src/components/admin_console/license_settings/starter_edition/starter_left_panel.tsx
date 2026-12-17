@@ -5,7 +5,7 @@ import React from 'react';
 import type {JSX, RefObject} from 'react';
 import {FormattedMessage, defineMessages} from 'react-intl';
 
-import {Button} from '@mattermost/shared/components/button';
+import {Button} from '@mattermost/compass-ui/components/button';
 
 import {FileTypes} from 'utils/constants';
 

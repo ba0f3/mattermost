@@ -505,6 +505,33 @@ func TestCreateChannelDisplayNameTrimsWhitespace(t *testing.T) {
 	require.Equal(t, channel.DisplayName, "Public 1")
 }
 
+func TestCreateChannelWithUserMaxChannelsPerTeam(t *testing.T) {
+	mainHelper.Parallel(t)
+	th := Setup(t).InitBasic(t)
+
+	count, appErr := th.App.GetNumberOfChannelsOnTeam(th.Context, th.BasicTeam.Id)
+	require.Nil(t, appErr)
+
+	newChannel := func() *model.Channel {
+		return &model.Channel{DisplayName: "Channel", Name: "name" + model.NewId(), Type: model.ChannelTypeOpen, TeamId: th.BasicTeam.Id}
+	}
+
+	t.Run("blocked when the team is at the limit", func(t *testing.T) {
+		th.App.UpdateConfig(func(cfg *model.Config) { *cfg.TeamSettings.MaxChannelsPerTeam = int64(count) })
+
+		_, appErr := th.App.CreateChannelWithUser(th.Context, newChannel(), th.BasicUser.Id)
+		require.NotNil(t, appErr)
+		require.Equal(t, "api.channel.create_channel.max_channel_limit.app_error", appErr.Id)
+	})
+
+	t.Run("no limit when max channels per team is 0", func(t *testing.T) {
+		th.App.UpdateConfig(func(cfg *model.Config) { *cfg.TeamSettings.MaxChannelsPerTeam = 0 })
+
+		_, appErr := th.App.CreateChannelWithUser(th.Context, newChannel(), th.BasicUser.Id)
+		require.Nil(t, appErr)
+	})
+}
+
 // TestCreateChannelWithUserIgnoresRequiredAttributesWithNoValues documents that
 // "required" is enforced only by the api4 handler that builds propertyValues
 // for the public create-channel endpoint, not by this app-layer entry point.
@@ -524,7 +551,11 @@ func TestCreateChannelWithUserIgnoresRequiredAttributesWithNoValues(t *testing.T
 	require.Nil(t, appErr)
 
 	memberLevel := model.PermissionLevelMember
-	field, appErr := th.App.CreatePropertyField(th.Context, &model.PropertyField{
+
+	// Seeded through the property service: App.CreatePropertyField refuses a
+	// field created already required while any active channel lacks a value,
+	// and this test is about creating a channel once such a field exists.
+	field, err := th.App.Srv().PropertyService().CreatePropertyField(th.Context, &model.PropertyField{
 		Name:              "f_" + model.NewId(),
 		Type:              model.PropertyFieldTypeText,
 		GroupID:           group.ID,
@@ -536,8 +567,8 @@ func TestCreateChannelWithUserIgnoresRequiredAttributesWithNoValues(t *testing.T
 		Attrs: model.StringInterface{
 			model.PropertyFieldAttrRequired: true,
 		},
-	}, false, "")
-	require.Nil(t, appErr)
+	})
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.Nil(t, th.App.DeletePropertyField(th.Context, group.ID, field.ID, true, ""))
 	})
@@ -610,7 +641,7 @@ func TestUpdateChannelPrivacy(t *testing.T) {
 	privateChannel := th.createChannel(t, th.BasicTeam, model.ChannelTypePrivate)
 	privateChannel.Type = model.ChannelTypeOpen
 
-	publicChannel, appErr := th.App.UpdateChannelPrivacy(th.Context, privateChannel, th.BasicUser)
+	publicChannel, appErr := th.App.UpdateChannelPrivacy(th.Context, privateChannel, th.BasicUser, UpdateChannelPrivacyOptions{})
 	require.Nil(t, appErr, "Failed to update channel privacy.")
 	assert.Equal(t, publicChannel.Id, privateChannel.Id)
 	assert.Equal(t, publicChannel.Type, model.ChannelTypeOpen)
@@ -628,7 +659,7 @@ func TestUpdateChannelPrivacyRejectsSpace(t *testing.T) {
 	}, -1)
 	require.NoError(t, err)
 
-	_, appErr := th.App.UpdateChannelPrivacy(th.Context, space, th.BasicUser)
+	_, appErr := th.App.UpdateChannelPrivacy(th.Context, space, th.BasicUser, UpdateChannelPrivacyOptions{})
 	require.NotNil(t, appErr)
 	assert.Equal(t, "app.channel.update_channel_privacy.space.app_error", appErr.Id)
 	assert.Equal(t, http.StatusBadRequest, appErr.StatusCode)
@@ -645,7 +676,7 @@ func TestUpdateChannelPrivacyWebSocketEvent(t *testing.T) {
 		defer closeWS()
 
 		privateChannel.Type = model.ChannelTypeOpen
-		_, appErr := th.App.UpdateChannelPrivacy(th.Context, privateChannel, th.BasicUser)
+		_, appErr := th.App.UpdateChannelPrivacy(th.Context, privateChannel, th.BasicUser, UpdateChannelPrivacyOptions{})
 		require.Nil(t, appErr)
 
 		select {
@@ -665,7 +696,7 @@ func TestUpdateChannelPrivacyWebSocketEvent(t *testing.T) {
 		defer closeWS()
 
 		publicChannel.Type = model.ChannelTypePrivate
-		_, appErr := th.App.UpdateChannelPrivacy(th.Context, publicChannel, th.BasicUser)
+		_, appErr := th.App.UpdateChannelPrivacy(th.Context, publicChannel, th.BasicUser, UpdateChannelPrivacyOptions{})
 		require.Nil(t, appErr)
 
 		select {
