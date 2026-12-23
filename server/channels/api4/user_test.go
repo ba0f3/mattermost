@@ -1316,6 +1316,26 @@ func TestGetUserByUsername(t *testing.T) {
 		CheckNotFoundStatus(t, resp)
 	})
 
+	t.Run("remote user with colon in username", func(t *testing.T) {
+		remoteUser, err := th.App.Srv().Store().User().Save(th.Context, &model.User{
+			Email:    th.GenerateTestEmail(),
+			Username: "bob." + model.NewId()[:10] + ".xmpp-demo.internal:xmpp",
+			RemoteId: new(model.NewId()),
+		})
+		require.NoError(t, err)
+
+		th.TestForAllClients(t, func(t *testing.T, client *model.Client4) {
+			ruser, _, err := client.GetUserByUsername(context.Background(), remoteUser.Username, "")
+			require.NoError(t, err)
+			require.Equal(t, remoteUser.Id, ruser.Id)
+			require.Equal(t, remoteUser.Username, ruser.Username)
+
+			_, resp, err := client.GetUserByUsername(context.Background(), "Bob:XMPP", "")
+			require.Error(t, err)
+			CheckBadRequestStatus(t, resp)
+		})
+	})
+
 	// Check against privacy config settings
 	th.App.UpdateConfig(func(cfg *model.Config) { *cfg.PrivacySettings.ShowEmailAddress = false })
 	th.App.UpdateConfig(func(cfg *model.Config) { *cfg.PrivacySettings.ShowFullName = false })
@@ -11118,6 +11138,35 @@ func TestLoginWithDesktopToken(t *testing.T) {
 
 		assert.Len(t, sessions, 0)
 	})
+
+	t.Run("respects user DeleteAt", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			authService string
+		}{
+			{name: "SAML", authService: model.UserAuthServiceSaml},
+			{name: "OAuth", authService: model.UserAuthServiceGitlab},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				authUser := th.CreateUserWithAuth(t, tc.authService)
+
+				token, appErr := th.App.GenerateAndSaveDesktopToken(time.Now().Unix(), authUser)
+				assert.Nil(t, appErr)
+
+				th.UpdateActiveUser(t, authUser, false)
+
+				// Checks that desktop token login consults user DeleteAt before creating a session.
+				_, resp, err := th.Client.LoginWithDesktopToken(context.Background(), *token, "")
+				require.Error(t, err)
+				CheckErrorID(t, err, "api.user.login.inactive.app_error")
+				CheckUnauthorizedStatus(t, resp)
+
+				sessions, _, sessErr := th.SystemAdminClient.GetSessions(context.Background(), authUser.Id, "")
+				require.NoError(t, sessErr)
+				assert.Len(t, sessions, 0)
+			})
+		}
+	})
 }
 
 func TestLoginSSOCodeExchangeDeprecated(t *testing.T) {
@@ -11210,6 +11259,95 @@ func TestLoginSSOCodeExchange(t *testing.T) {
 		assert.Equal(t, samlUser.Id, user.Id)
 		assert.Equal(t, samlUser.Email, user.Email)
 		assert.Equal(t, samlUser.Username, user.Username)
+	})
+
+	t.Run("respects user DeleteAt", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			authService string
+		}{
+			{name: "SAML", authService: model.UserAuthServiceSaml},
+			{name: "OAuth", authService: model.UserAuthServiceGitlab},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				authUser := th.CreateUserWithAuth(t, tc.authService)
+
+				codeVerifier := "test_code_verifier_delete_at_" + tc.name
+				state := "test_state_delete_at_" + tc.name
+
+				sum := sha256.Sum256([]byte(codeVerifier))
+				codeChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+				extra := map[string]string{
+					"user_id":               authUser.Id,
+					"code_challenge":        codeChallenge,
+					"code_challenge_method": "S256",
+					"state":                 state,
+				}
+
+				token := model.NewToken(model.TokenTypeSSOCodeExchange, model.MapToJSON(extra))
+				require.NoError(t, th.App.Srv().Store().Token().Save(token))
+
+				th.UpdateActiveUser(t, authUser, false)
+
+				props := map[string]string{
+					"login_code":    token.Token,
+					"code_verifier": codeVerifier,
+					"state":         state,
+				}
+
+				// Checks that SSO code exchange consults user DeleteAt before creating a session.
+				resp, err := th.Client.DoAPIPost(context.Background(), "/users/login/sso/code-exchange", model.MapToJSON(props))
+				require.Error(t, err)
+				CheckErrorID(t, err, "api.user.login.inactive.app_error")
+				CheckUnauthorizedStatus(t, model.BuildResponse(resp))
+				require.Empty(t, resp.Header.Get(model.HeaderToken))
+
+				sessions, _, sessErr := th.SystemAdminClient.GetSessions(context.Background(), authUser.Id, "")
+				require.NoError(t, sessErr)
+				assert.Len(t, sessions, 0)
+			})
+		}
+	})
+
+	t.Run("rejects user converted to bot", func(t *testing.T) {
+		samlUser := th.CreateUserWithAuth(t, model.UserAuthServiceSaml)
+
+		codeVerifier := "test_code_verifier_convert_to_bot"
+		state := "test_state_convert_to_bot"
+
+		sum := sha256.Sum256([]byte(codeVerifier))
+		codeChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+		extra := map[string]string{
+			"user_id":               samlUser.Id,
+			"code_challenge":        codeChallenge,
+			"code_challenge_method": "S256",
+			"state":                 state,
+		}
+
+		token := model.NewToken(model.TokenTypeSSOCodeExchange, model.MapToJSON(extra))
+		require.NoError(t, th.App.Srv().Store().Token().Save(token))
+
+		_, appErr := th.App.ConvertUserToBot(th.Context, samlUser)
+		require.Nil(t, appErr)
+
+		props := map[string]string{
+			"login_code":    token.Token,
+			"code_verifier": codeVerifier,
+			"state":         state,
+		}
+
+		// Checks that a code minted before ConvertUserToBot can't create a session for the bot.
+		resp, err := th.Client.DoAPIPost(context.Background(), "/users/login/sso/code-exchange", model.MapToJSON(props))
+		require.Error(t, err)
+		CheckErrorID(t, err, "api.user.login.bot_login_forbidden.app_error")
+		CheckUnauthorizedStatus(t, model.BuildResponse(resp))
+		require.Empty(t, resp.Header.Get(model.HeaderToken))
+
+		sessions, _, sessErr := th.SystemAdminClient.GetSessions(context.Background(), samlUser.Id, "")
+		require.NoError(t, sessErr)
+		assert.Len(t, sessions, 0)
 	})
 }
 
